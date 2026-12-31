@@ -56,47 +56,44 @@ func (f *FapTapExtractor) extractVideo(ctx context.Context, client *http.Client,
 	videoID := filepath.Base(targetURL.Path)
 	pageURL := targetURL.String()
 
-	bodyBytes, finalURL, err := common.FetchBytesWithRetry(ctx, client, pageURL, "", common.MaxHTMLBytes, common.DefaultTimeout)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch faptap video page: %w", err)
-	}
+	bodyBytes, finalURL, htmlErr := common.FetchBytesWithRetry(ctx, client, pageURL, "", common.MaxHTMLBytes, common.DefaultTimeout)
 	if finalURL != nil {
 		targetURL = finalURL
 	}
 
-	bodyStr := string(bodyBytes)
-	videoTitle := ""
-	streamURL := ""
+	var bodyStr, videoTitle, streamURL, thumbURL string
+	if htmlErr == nil {
+		bodyStr = string(bodyBytes)
 
-	// Extract title from og:title or <title>
-	if m := reFapTapOGTitle.FindStringSubmatch(bodyStr); len(m) > 1 {
-		t := html.UnescapeString(m[1])
-		t = strings.TrimSpace(reFapTapSiteSuffix.ReplaceAllString(t, ""))
-		if t != "" {
-			videoTitle = t
-		}
-	}
-	if videoTitle == "" {
-		if m := reFapTapTitle.FindStringSubmatch(bodyStr); len(m) > 1 {
+		// Extract title from og:title or <title>
+		if m := reFapTapOGTitle.FindStringSubmatch(bodyStr); len(m) > 1 {
 			t := html.UnescapeString(m[1])
 			t = strings.TrimSpace(reFapTapSiteSuffix.ReplaceAllString(t, ""))
 			if t != "" {
 				videoTitle = t
 			}
 		}
+		if videoTitle == "" {
+			if m := reFapTapTitle.FindStringSubmatch(bodyStr); len(m) > 1 {
+				t := html.UnescapeString(m[1])
+				t = strings.TrimSpace(reFapTapSiteSuffix.ReplaceAllString(t, ""))
+				if t != "" {
+					videoTitle = t
+				}
+			}
+		}
+
+		// Look for BunnyCDN host and stream UUID in HTML (from og:image or text)
+		if m := reFapTapBunnyCDN.FindStringSubmatch(bodyStr); len(m) > 2 {
+			bunnyHost := m[1]
+			videoUUID := m[2]
+			streamURL = fmt.Sprintf("https://%s/%s/playlist.m3u8", bunnyHost, videoUUID)
+		}
 	}
 
-	// Look for BunnyCDN host and stream UUID in HTML (from og:image or text)
-	if m := reFapTapBunnyCDN.FindStringSubmatch(bodyStr); len(m) > 2 {
-		bunnyHost := m[1]
-		videoUUID := m[2]
-		streamURL = fmt.Sprintf("https://%s/%s/playlist.m3u8", bunnyHost, videoUUID)
-	}
-
-	// If streamURL not found from HTML, query the FapTap API
-	var thumbURL string
+	// If streamURL was not found in HTML (or HTML returned 404 for soft-deleted videos), query the API.
 	if streamURL == "" && videoID != "" && videoID != "." && videoID != "/" {
-		apiURL := fmt.Sprintf("https://faptap.net/api/videos/%s", videoID)
+		apiURL := fmt.Sprintf("%s://%s/api/videos/%s", targetURL.Scheme, targetURL.Host, videoID)
 		apiBytes, _, apiErr := common.FetchBytesWithRetry(ctx, client, apiURL, pageURL, 2<<20, common.DefaultTimeout)
 		if apiErr == nil {
 			var resp struct {
@@ -129,11 +126,14 @@ func (f *FapTapExtractor) extractVideo(ctx context.Context, client *http.Client,
 		}
 	}
 
-	if thumbURL == "" {
+	if thumbURL == "" && bodyStr != "" {
 		thumbURL = extractThumbnailFromHTML(bodyStr, targetURL)
 	}
 
 	if streamURL == "" {
+		if htmlErr != nil {
+			return nil, fmt.Errorf("failed to fetch faptap video page: %w", htmlErr)
+		}
 		return nil, fmt.Errorf("no stream URL found for faptap video %s", targetURL.String())
 	}
 

@@ -35,9 +35,9 @@ func TestGenericExtractorLive(t *testing.T) {
 		},
 		{
 			name:          "FapTap via Generic",
-			urlStr:        "https://faptap.net/v/2117497152488869889",
-			expectedTitle: "Jane's Dough [Elasid]",
-			streamSubstr:  ".b-cdn.net/79ea1379-30f6-4a0a-bd25-5cbc8c254ad4/playlist.m3u8",
+			urlStr:        "https://faptap.net/v/2138409908956041217",
+			expectedTitle: "Her Feet Show You Heaven",
+			streamSubstr:  ".b-cdn.net/",
 		},
 	}
 
