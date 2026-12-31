@@ -661,16 +661,13 @@ func downloadHLSTrack(
 		fmt.Fprintf(os.Stderr, "Downloading %d segments (Resolution: %s, Downloader: %s)...\n", len(segments), selectedRes, ed)
 	}
 
-	var completedChunks int32
-	var totalDownloadedBytes uint64
-	var activeWorkers int32
+	prog := newSegmentProgress(len(segments))
 
 	jobs := make(chan int, len(segments))
 	for i := range segments {
 		partFile := filepath.Join(partsDir, fmt.Sprintf("%05d%s", i, partExt))
 		if size, err := validatePart(partFile); err == nil {
-			atomic.AddInt32(&completedChunks, 1)
-			atomic.AddUint64(&totalDownloadedBytes, uint64(size))
+			prog.AddPreCompleted(size)
 			continue
 		} else if !os.IsNotExist(err) {
 			_ = os.Remove(partFile)
@@ -688,44 +685,7 @@ func downloadHLSTrack(
 		perWorkerRate = max(opts.RateLimit/int64(workerCount), 1024)
 	}
 
-	uiCtx, uiCancel := context.WithCancel(context.Background())
-	var uiWg sync.WaitGroup
-	if useANSI {
-		uiWg.Go(func() {
-			ticker := time.NewTicker(250 * time.Millisecond)
-			defer ticker.Stop()
-
-			lastBytes := atomic.LoadUint64(&totalDownloadedBytes)
-			lastTime := time.Now()
-			for {
-				select {
-				case <-uiCtx.Done():
-					return
-				case t := <-ticker.C:
-					currentBytes := atomic.LoadUint64(&totalDownloadedBytes)
-					completed := atomic.LoadInt32(&completedChunks)
-					workers := atomic.LoadInt32(&activeWorkers)
-
-					duration := t.Sub(lastTime).Seconds()
-					var speed float64
-					if duration > 0 && currentBytes >= lastBytes {
-						speed = float64(currentBytes-lastBytes) / duration
-					}
-					lastBytes = currentBytes
-					lastTime = t
-
-					percent := float64(completed) / float64(len(segments)) * 100
-					fmt.Fprintf(os.Stderr, "\r\033[K[%s] %.1f%% (%d/%d parts) | %s | %s/s | Workers: %d",
-						common.FormatProgressBar(percent, 20),
-						percent, completed, len(segments),
-						common.FormatBytes(currentBytes),
-						common.FormatBytes(uint64(speed)),
-						workers,
-					)
-				}
-			}
-		})
-	}
+	stopUI := prog.StartUI(useANSI)
 
 	downloadCtx, downloadCancel := context.WithCancel(ctx)
 	defer downloadCancel()
@@ -758,7 +718,7 @@ func downloadHLSTrack(
 				waitTime := 2 * time.Second
 				useExternal := ed != "native" && !(seg.ByteRange != nil && (ed == "wget" || ed == "aria2c"))
 
-				atomic.AddInt32(&activeWorkers, 1)
+				prog.activeWorkers.Add(1)
 			retryLoop:
 				for attempt := 1; attempt <= common.MaxRetries; attempt++ {
 					if downloadCtx.Err() != nil {
@@ -766,14 +726,14 @@ func downloadHLSTrack(
 						break
 					}
 					if attempt > 1 {
-						atomic.AddInt32(&activeWorkers, -1)
+						prog.activeWorkers.Add(-1)
 						timer := time.NewTimer(waitTime)
 						select {
 						case <-timer.C:
-							atomic.AddInt32(&activeWorkers, 1)
+							prog.activeWorkers.Add(1)
 						case <-downloadCtx.Done():
 							timer.Stop()
-							atomic.AddInt32(&activeWorkers, 1)
+							prog.activeWorkers.Add(1)
 							lastErr = downloadCtx.Err()
 							break retryLoop
 						}
@@ -784,6 +744,7 @@ func downloadHLSTrack(
 						extVR := buildExternalVR(client, vr, segURL)
 						extArgs := extraArgs
 						var dlErr error
+						prog.BeginExternal(tmpPartFile)
 						switch ed {
 						case "curl":
 							if seg.ByteRange != nil {
@@ -796,6 +757,7 @@ func downloadHLSTrack(
 							dlErr = RunAria2cDownloader(downloadCtx, &extVR, segURL.String(), tmpPartFile, extArgs, perWorkerRate, true)
 						}
 						if dlErr != nil {
+							prog.AbortExternal(tmpPartFile)
 							_ = os.Remove(tmpPartFile)
 							lastErr = dlErr
 							continue
@@ -803,17 +765,20 @@ func downloadHLSTrack(
 						if seg.KeyMethod == "AES-128" {
 							encData, readErr := os.ReadFile(tmpPartFile)
 							if readErr != nil {
+								prog.AbortExternal(tmpPartFile)
 								_ = os.Remove(tmpPartFile)
 								lastErr = readErr
 								continue
 							}
 							decData, decErr := DecryptAES128CBC(encData, keyCache[seg.KeyURI], seg.KeyIV)
 							if decErr != nil {
+								prog.AbortExternal(tmpPartFile)
 								_ = os.Remove(tmpPartFile)
 								lastErr = decErr
 								continue
 							}
 							if writeErr := os.WriteFile(tmpPartFile, decData, 0644); writeErr != nil {
+								prog.AbortExternal(tmpPartFile)
 								_ = os.Remove(tmpPartFile)
 								lastErr = writeErr
 								continue
@@ -821,54 +786,88 @@ func downloadHLSTrack(
 						}
 						segSize, valErr := validatePart(tmpPartFile)
 						if valErr != nil {
+							prog.AbortExternal(tmpPartFile)
 							_ = os.Remove(tmpPartFile)
 							lastErr = valErr
 							continue
 						}
-						if err := os.Rename(tmpPartFile, partFile); err != nil {
+						if err := prog.FinishExternal(tmpPartFile, partFile, segSize); err != nil {
 							_ = os.Remove(tmpPartFile)
 							lastErr = err
 							continue
 						}
-						atomic.AddUint64(&totalDownloadedBytes, uint64(segSize))
 						lastErr = nil
 						break
 					}
 
-					// Native path (also handles byte-range fallback for wget/aria2c).
-					data, err := fetchBytesWithRangeRetry(downloadCtx, client, segURL, vr.Referer, vr.Headers, seg.ByteRange, limiter)
-					if err != nil {
-						lastErr = err
-						break
-					}
+					// Native AES-128 path: fetch with live progress, decrypt, write, validate.
 					if seg.KeyMethod == "AES-128" {
+						slot := prog.BeginNative(i)
+						data, err := fetchBytesWithRangeRetryProgress(downloadCtx, client, segURL, vr.Referer, vr.Headers, seg.ByteRange, limiter, slot)
+						if err != nil {
+							prog.AbortNative(i)
+							lastErr = err
+							break
+						}
 						data, err = DecryptAES128CBC(data, keyCache[seg.KeyURI], seg.KeyIV)
 						if err != nil {
+							prog.AbortNative(i)
 							lastErr = fmt.Errorf("decrypt failed: %w", err)
 							continue
 						}
+						if err := os.WriteFile(tmpPartFile, data, 0644); err != nil {
+							prog.AbortNative(i)
+							_ = os.Remove(tmpPartFile)
+							lastErr = err
+							continue
+						}
+						segSize, valErr := validatePart(tmpPartFile)
+						if valErr != nil {
+							prog.AbortNative(i)
+							_ = os.Remove(tmpPartFile)
+							lastErr = valErr
+							continue
+						}
+						if err := prog.FinishNative(i, tmpPartFile, partFile, segSize); err != nil {
+							_ = os.Remove(tmpPartFile)
+							lastErr = err
+							continue
+						}
+						lastErr = nil
+						break
 					}
-					if err := os.WriteFile(tmpPartFile, data, 0644); err != nil {
+
+					// Native unencrypted path: stream directly to disk with live progress and idle timeout.
+					slot := prog.BeginNative(i)
+					retryable, retryWait, err := downloadSegmentToFileAttempt(downloadCtx, client, segURL, vr.Referer, vr.Headers, seg.ByteRange, limiter, tmpPartFile, slot)
+					if err != nil {
+						prog.AbortNative(i)
 						_ = os.Remove(tmpPartFile)
 						lastErr = err
+						if !retryable {
+							break
+						}
+						if retryWait > waitTime {
+							waitTime = retryWait
+						}
 						continue
 					}
 					segSize, valErr := validatePart(tmpPartFile)
 					if valErr != nil {
+						prog.AbortNative(i)
 						_ = os.Remove(tmpPartFile)
 						lastErr = valErr
 						continue
 					}
-					if err := os.Rename(tmpPartFile, partFile); err != nil {
+					if err := prog.FinishNative(i, tmpPartFile, partFile, segSize); err != nil {
 						_ = os.Remove(tmpPartFile)
 						lastErr = err
 						continue
 					}
-					atomic.AddUint64(&totalDownloadedBytes, uint64(segSize))
 					lastErr = nil
 					break
 				}
-				atomic.AddInt32(&activeWorkers, -1)
+				prog.activeWorkers.Add(-1)
 
 				if lastErr != nil {
 					if ctx.Err() == nil {
@@ -880,14 +879,12 @@ func downloadHLSTrack(
 					downloadCancel()
 					return
 				}
-				atomic.AddInt32(&completedChunks, 1)
 			}
 		})
 	}
 
 	wg.Wait()
-	uiCancel()
-	uiWg.Wait()
+	stopUI()
 	close(errChan)
 
 	if ctx.Err() != nil {
@@ -897,7 +894,7 @@ func downloadHLSTrack(
 		return "", err
 	}
 
-	currentBytes := atomic.LoadUint64(&totalDownloadedBytes)
+	currentBytes, _, _, _ := prog.Snapshot()
 	if useANSI {
 		fmt.Fprintf(os.Stderr, "\r\033[K[%s] 100.0%% (%d/%d parts) | %s | 0 B/s | Workers: 0\n",
 			common.FormatProgressBar(100.0, 20),
@@ -1138,21 +1135,15 @@ func downloadDirectSegmented(
 		uiWg.Go(func() {
 			ticker := time.NewTicker(250 * time.Millisecond)
 			defer ticker.Stop()
-			lastBytes := atomic.LoadUint64(&downloaded)
-			lastTime := time.Now()
+			tracker := newSpeedTracker(2 * time.Second)
+			tracker.Add(time.Now(), atomic.LoadUint64(&downloaded))
 			for {
 				select {
 				case <-uiCtx.Done():
 					return
 				case now := <-ticker.C:
 					curr := atomic.LoadUint64(&downloaded)
-					dt := now.Sub(lastTime).Seconds()
-					var speed float64
-					if dt > 0 && curr >= lastBytes {
-						speed = float64(curr-lastBytes) / dt
-					}
-					lastBytes = curr
-					lastTime = now
+					speed := tracker.Add(now, curr)
 					pct := (float64(curr) / float64(totalSize)) * 100
 					fmt.Fprintf(os.Stderr, "\r\033[K[%s] %.1f%% | %s / %s | %s/s",
 						common.FormatProgressBar(pct, 20), pct,
@@ -1196,7 +1187,7 @@ func downloadDirectSegmented(
 						waitTime *= 2
 					}
 
-					reqCtx, reqCancel := context.WithTimeout(dlCtx, 90*time.Second)
+					reqCtx, reqCancel := context.WithCancel(dlCtx)
 					req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL.String(), nil)
 					if err != nil {
 						reqCancel()
@@ -1244,9 +1235,11 @@ func downloadDirectSegmented(
 						lastErr = err
 						continue
 					}
-					reader := common.NewRateLimitedReader(reqCtx, resp.Body, limiter)
+					itr := newIdleTimeoutReader(resp.Body, reqCancel, segmentIdleTimeout)
+					reader := common.NewRateLimitedReader(reqCtx, itr, limiter)
 					pr := &progressReader{Reader: reader, counter: &downloaded}
 					written, copyErr := io.Copy(out, pr)
+					itr.Stop()
 					syncErr := out.Sync()
 					closeErr := out.Close()
 					resp.Body.Close()
@@ -1257,7 +1250,9 @@ func downloadDirectSegmented(
 							atomic.AddUint64(&downloaded, ^uint64(written-1))
 						}
 						_ = os.Remove(tmpFile)
-						if copyErr != nil {
+						if itr.TimedOut() && dlCtx.Err() == nil {
+							lastErr = fmt.Errorf("chunk %d stalled for %s", ch.index, segmentIdleTimeout)
+						} else if copyErr != nil {
 							lastErr = copyErr
 						} else if syncErr != nil {
 							lastErr = syncErr
@@ -1475,21 +1470,15 @@ func downloadDirectSingle(
 			uiWg.Go(func() {
 				ticker := time.NewTicker(250 * time.Millisecond)
 				defer ticker.Stop()
-				lastBytes := downloaded
-				lastTime := time.Now()
+				tracker := newSpeedTracker(2 * time.Second)
+				tracker.Add(time.Now(), atomic.LoadUint64(&downloaded))
 				for {
 					select {
 					case <-uiCtx.Done():
 						return
 					case now := <-ticker.C:
 						currBytes := atomic.LoadUint64(&downloaded)
-						deltaTime := now.Sub(lastTime).Seconds()
-						var speed float64
-						if deltaTime > 0 && currBytes >= lastBytes {
-							speed = float64(currBytes-lastBytes) / deltaTime
-						}
-						lastBytes = currBytes
-						lastTime = now
+						speed := tracker.Add(now, currBytes)
 						if totalSize > 0 {
 							percent := (float64(currBytes) / float64(totalSize)) * 100.0
 							fmt.Fprintf(os.Stderr, "\r\033[K[%s] %.1f%% | %s / %s | %s/s",

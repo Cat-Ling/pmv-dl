@@ -227,6 +227,9 @@ func RunAria2cDownloader(ctx context.Context, vr *extractor.VideoResult, streamU
 			"--auto-file-renaming=false", "--allow-overwrite=true",
 			"-d", outDir, "-o", outBase,
 		}
+		if !argsContainFlag(extraArgs, "--file-allocation") {
+			args = append(args, "--file-allocation=none")
+		}
 	} else {
 		args = []string{
 			"-x16", "-s16", "-j16", "--min-split-size=1M",

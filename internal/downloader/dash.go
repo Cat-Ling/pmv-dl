@@ -686,14 +686,17 @@ func downloadDASHRepToFile(ctx context.Context, client *http.Client, vr *extract
 		return err
 	}
 
+	useANSI := !opts.Quiet && common.AllowProgressANSI(os.Stderr)
 	if !opts.Quiet {
 		fmt.Fprintf(os.Stderr, "Downloading DASH %s track (%d segments, %dx%d, Downloader: %s)...\n", label, len(rep.Segments), rep.Width, rep.Height, ed)
 	}
 
+	prog := newSegmentProgress(len(rep.Segments))
 	jobs := make(chan int, len(rep.Segments))
 	for i := range rep.Segments {
 		partFile := filepath.Join(partsDir, fmt.Sprintf("%05d.m4s", i))
-		if _, err := ValidateFMP4SegmentFile(partFile); err == nil {
+		if size, err := ValidateFMP4SegmentFile(partFile); err == nil {
+			prog.AddPreCompleted(size)
 			continue
 		} else if !os.IsNotExist(err) {
 			_ = os.Remove(partFile)
@@ -709,6 +712,8 @@ func downloadDASHRepToFile(ctx context.Context, client *http.Client, vr *extract
 	if opts.RateLimit > 0 && workerCount > 0 {
 		perWorkerRate = max(opts.RateLimit/int64(workerCount), 1024)
 	}
+
+	stopUI := prog.StartUI(useANSI)
 
 	dlCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -737,63 +742,112 @@ func downloadDASHRepToFile(ctx context.Context, client *http.Client, vr *extract
 				}
 				partFile := filepath.Join(partsDir, fmt.Sprintf("%05d.m4s", i))
 				tmpFile := partFile + ".tmp"
+				useExternal := ed != "native" && !(br != nil && (ed == "wget" || ed == "aria2c"))
 
-				if ed != "native" && !(br != nil && (ed == "wget" || ed == "aria2c")) {
-					extVR := buildExternalVR(client, vr, segURL)
-					extArgs := extraArgs
-					var dlErr error
-					switch ed {
-					case "curl":
-						if br != nil {
-							extArgs = append(append([]string(nil), extraArgs...), "-r", fmt.Sprintf("%d-%d", br.Offset, br.Offset+br.Limit-1))
-						}
-						dlErr = RunCurlDownloader(dlCtx, &extVR, segURL.String(), tmpFile, false, extArgs, perWorkerRate, true)
-					case "wget":
-						dlErr = RunWgetDownloader(dlCtx, &extVR, segURL.String(), tmpFile, false, extArgs, perWorkerRate, true)
-					case "aria2c":
-						dlErr = RunAria2cDownloader(dlCtx, &extVR, segURL.String(), tmpFile, extArgs, perWorkerRate, true)
+				var lastErr error
+				waitTime := 2 * time.Second
+
+				prog.activeWorkers.Add(1)
+			retryLoop:
+				for attempt := 1; attempt <= common.MaxRetries; attempt++ {
+					if dlCtx.Err() != nil {
+						lastErr = dlCtx.Err()
+						break
 					}
-					if dlErr == nil {
-						if _, valErr := ValidateFMP4SegmentFile(tmpFile); valErr == nil {
-							if renErr := os.Rename(tmpFile, partFile); renErr == nil {
-								continue
+					if attempt > 1 {
+						prog.activeWorkers.Add(-1)
+						timer := time.NewTimer(waitTime)
+						select {
+						case <-timer.C:
+							prog.activeWorkers.Add(1)
+						case <-dlCtx.Done():
+							timer.Stop()
+							prog.activeWorkers.Add(1)
+							lastErr = dlCtx.Err()
+							break retryLoop
+						}
+						waitTime *= 2
+					}
+
+					if useExternal {
+						extVR := buildExternalVR(client, vr, segURL)
+						extArgs := extraArgs
+						var dlErr error
+						prog.BeginExternal(tmpFile)
+						switch ed {
+						case "curl":
+							if br != nil {
+								extArgs = append(append([]string(nil), extraArgs...), "-r", fmt.Sprintf("%d-%d", br.Offset, br.Offset+br.Limit-1))
 							}
+							dlErr = RunCurlDownloader(dlCtx, &extVR, segURL.String(), tmpFile, false, extArgs, perWorkerRate, true)
+						case "wget":
+							dlErr = RunWgetDownloader(dlCtx, &extVR, segURL.String(), tmpFile, false, extArgs, perWorkerRate, true)
+						case "aria2c":
+							dlErr = RunAria2cDownloader(dlCtx, &extVR, segURL.String(), tmpFile, extArgs, perWorkerRate, true)
 						}
+						if dlErr != nil {
+							prog.AbortExternal(tmpFile)
+							_ = os.Remove(tmpFile)
+							lastErr = dlErr
+							continue
+						}
+						segSize, valErr := ValidateFMP4SegmentFile(tmpFile)
+						if valErr != nil {
+							prog.AbortExternal(tmpFile)
+							_ = os.Remove(tmpFile)
+							lastErr = valErr
+							continue
+						}
+						if err := prog.FinishExternal(tmpFile, partFile, segSize); err != nil {
+							_ = os.Remove(tmpFile)
+							lastErr = err
+							continue
+						}
+						lastErr = nil
+						break
 					}
-					_ = os.Remove(tmpFile)
-					if dlErr == nil {
-						dlErr = errors.New("invalid DASH segment downloaded")
-					}
-					select {
-					case errChan <- fmt.Errorf("DASH segment %d failed: %w", i, dlErr):
-					default:
-					}
-					cancel()
-					return
-				}
 
-				data, err := fetchBytesWithRangeRetry(dlCtx, client, segURL, vr.Referer, vr.Headers, br, limiter)
-				if err != nil {
-					select {
-					case errChan <- fmt.Errorf("DASH segment %d failed: %w", i, err):
-					default:
+					slot := prog.BeginNative(i)
+					retryable, retryWait, dlErr := downloadSegmentToFileAttempt(dlCtx, client, segURL, vr.Referer, vr.Headers, br, limiter, tmpFile, slot)
+					if dlErr != nil {
+						prog.AbortNative(i)
+						_ = os.Remove(tmpFile)
+						lastErr = dlErr
+						if !retryable {
+							break
+						}
+						if retryWait > waitTime {
+							waitTime = retryWait
+						}
+						continue
 					}
-					cancel()
-					return
-				}
-				if err := os.WriteFile(tmpFile, data, 0644); err != nil {
-					select {
-					case errChan <- err:
-					default:
+					stat, statErr := os.Stat(tmpFile)
+					if statErr != nil || stat.IsDir() || stat.Size() == 0 {
+						prog.AbortNative(i)
+						_ = os.Remove(tmpFile)
+						if statErr != nil {
+							lastErr = statErr
+						} else {
+							lastErr = errors.New("empty DASH segment downloaded")
+						}
+						continue
 					}
-					cancel()
-					return
+					if err := prog.FinishNative(i, tmpFile, partFile, stat.Size()); err != nil {
+						_ = os.Remove(tmpFile)
+						lastErr = err
+						continue
+					}
+					lastErr = nil
+					break
 				}
-				if err := os.Rename(tmpFile, partFile); err != nil {
-					_ = os.Remove(tmpFile)
-					select {
-					case errChan <- err:
-					default:
+				prog.activeWorkers.Add(-1)
+
+				if lastErr != nil {
+					if ctx.Err() == nil {
+						select {
+						case errChan <- fmt.Errorf("DASH segment %d failed: %w", i, lastErr):
+						default:
+						}
 					}
 					cancel()
 					return
@@ -802,6 +856,7 @@ func downloadDASHRepToFile(ctx context.Context, client *http.Client, vr *extract
 		})
 	}
 	wg.Wait()
+	stopUI()
 	close(errChan)
 
 	if ctx.Err() != nil {
@@ -809,6 +864,15 @@ func downloadDASHRepToFile(ctx context.Context, client *http.Client, vr *extract
 	}
 	if err, ok := <-errChan; ok && err != nil {
 		return err
+	}
+
+	if useANSI {
+		currentBytes, _, _, _ := prog.Snapshot()
+		fmt.Fprintf(os.Stderr, "\r\033[K[%s] 100.0%% (%d/%d parts) | %s | 0 B/s | Workers: 0\n",
+			common.FormatProgressBar(100.0, 20),
+			len(rep.Segments), len(rep.Segments),
+			common.FormatBytes(currentBytes),
+		)
 	}
 
 	tmpOut := outputFile + ".tmp"
@@ -854,86 +918,4 @@ func downloadDASHRepToFile(ctx context.Context, client *http.Client, vr *extract
 	}
 	_ = os.RemoveAll(partsDir)
 	return nil
-}
-
-func fetchBytesWithRangeRetry(ctx context.Context, client *http.Client, targetURL *url.URL, referer string, headers map[string]string, br *HLSByteRange, limiter *common.RateLimiter) ([]byte, error) {
-	waitTime := 2 * time.Second
-	var lastErr error
-
-	for attempt := 1; attempt <= common.MaxRetries; attempt++ {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if attempt > 1 {
-			timer := time.NewTimer(waitTime)
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				timer.Stop()
-				return nil, ctx.Err()
-			}
-			waitTime *= 2
-		}
-
-		reqCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL.String(), nil)
-		if err != nil {
-			cancel()
-			return nil, err
-		}
-		applyMediaHeaders(req, referer, headers)
-		req.Header.Set("Accept-Encoding", "identity")
-		if br != nil && br.Limit > 0 {
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", br.Offset, br.Offset+br.Limit-1))
-		}
-
-		resp, err := client.Do(req)
-		if err != nil {
-			cancel()
-			lastErr = err
-			continue
-		}
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-			wait := common.RetryDelay(resp, waitTime)
-			retry := common.ShouldRetryStatus(resp.StatusCode)
-			statusErr := fmt.Errorf("HTTP %s", resp.Status)
-			resp.Body.Close()
-			cancel()
-			if !retry {
-				return nil, statusErr
-			}
-			lastErr = statusErr
-			waitTime = wait
-			continue
-		}
-
-		reader := io.LimitReader(resp.Body, common.MaxSegmentBytes+1)
-		if limiter != nil {
-			reader = common.NewRateLimitedReader(reqCtx, reader, limiter)
-		}
-		data, err := io.ReadAll(reader)
-		resp.Body.Close()
-		cancel()
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if int64(len(data)) > common.MaxSegmentBytes {
-			return nil, fmt.Errorf("segment exceeded maximum size of %d bytes", common.MaxSegmentBytes)
-		}
-		if br != nil && br.Limit > 0 && resp.StatusCode == http.StatusOK {
-			end := br.Offset + br.Limit
-			if int64(len(data)) < end {
-				lastErr = fmt.Errorf("short full response for byte range (%d < %d)", len(data), end)
-				continue
-			}
-			data = data[br.Offset:end]
-		}
-		if br != nil && br.Limit > 0 && int64(len(data)) != br.Limit {
-			lastErr = fmt.Errorf("incomplete byte-range read (%d of %d bytes)", len(data), br.Limit)
-			continue
-		}
-		return data, nil
-	}
-	return nil, lastErr
 }
