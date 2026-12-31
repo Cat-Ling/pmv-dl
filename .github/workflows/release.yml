@@ -182,18 +182,37 @@ jobs:
             local notes_file="$2"
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
-            gh release delete "nightly" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes 2>/dev/null || true
-            git tag -d "nightly" 2>/dev/null || true
             git tag -f "nightly" "$GITHUB_SHA"
             git push origin "refs/tags/nightly" --force
-            gh release create "nightly" \
-              --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
-              --prerelease \
-              --latest=false \
-              --title "$title" \
-              --notes-file "$notes_file" \
-              dist/*
+
+            local attempt
+            for attempt in 1 2 3; do
+              if gh release view "nightly" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+                if gh release upload "nightly" --repo "$GITHUB_REPOSITORY" --clobber dist/* \
+                  && gh release edit "nightly" \
+                    --repo "$GITHUB_REPOSITORY" \
+                    --title "$title" \
+                    --notes-file "$notes_file" \
+                    --prerelease \
+                    --latest=false; then
+                  return 0
+                fi
+              else
+                if gh release create "nightly" \
+                  --repo "$GITHUB_REPOSITORY" \
+                  --target "$GITHUB_SHA" \
+                  --prerelease \
+                  --latest=false \
+                  --title "$title" \
+                  --notes-file "$notes_file" \
+                  dist/*; then
+                  return 0
+                fi
+              fi
+              echo "Attempt ${attempt} failed; retrying in $((attempt * 5))s..." >&2
+              sleep $((attempt * 5))
+            done
+            return 1
           }
 
           if [ "$RELEASE_MODE" = "tag" ]; then
