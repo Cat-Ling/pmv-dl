@@ -1,6 +1,8 @@
 # pmv-dl
 
-Go CLI media downloader for videos, galleries, playlists, and direct/HLS streams.
+Go CLI media downloader for VOD videos, galleries, playlists, direct HTTP/HTTPS (multi-range segmented with auto-resume), HLS (AES-128, fMP4, byte-range, separate audio), and MPEG-DASH (`.mpd`).
+
+When `ffmpeg` is installed, downloaded `.ts` HLS outputs are remuxed to `.mp4` automatically unless `-remux-video ts` is passed.
 
 Run `./pmv-dl -list-extractors` to see all supported sites (PMVHaven, PMVClub/GoonChan, PMVHero, FapTap, PMVTube, Gig.sex, NoodleMagazine/Mat6tube, Spreee, ProstoPorno, StarWanks, Ebalovo, Ruvideos, PornHao, Eporner, HeavyFetish, Yandex Video, and generic web/HLS).
 

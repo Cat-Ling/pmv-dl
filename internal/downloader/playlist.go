@@ -134,13 +134,14 @@ func DownloadPlaylist(ctx context.Context, client *http.Client, pr *extractor.Pl
 			} else {
 				succeeded++
 				if filePath != "" && filePath != "-" && !itemOpts.ToStdout {
+					ppOpts := effectivePostProcOpts(filePath, itemOpts)
 					if ppErr := postprocessor.RunPipeline(ctx, &postprocessor.MediaInfo{
 						FilePath:     filePath,
 						Title:        vr.Title,
 						ThumbnailURL: vr.ThumbnailURL,
 						Referer:      vr.Referer,
 						HTTPClient:   client,
-					}, itemOpts); ppErr != nil {
+					}, ppOpts); ppErr != nil {
 						log.Printf("Warning: postprocessing failed for %s: %v", entry.Title, ppErr)
 					}
 				}

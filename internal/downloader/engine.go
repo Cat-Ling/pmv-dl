@@ -4,11 +4,25 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"path/filepath"
+	"strings"
 
 	"pmv-dl/internal/common"
 	"pmv-dl/internal/extractor"
 	"pmv-dl/internal/postprocessor"
 )
+
+func effectivePostProcOpts(filePath string, opts common.DownloadOptions) common.DownloadOptions {
+	if strings.EqualFold(filepath.Ext(filePath), ".ts") &&
+		opts.RemuxVideo == "" &&
+		opts.RecodeVideo == "" &&
+		!opts.ExtractAudio {
+		if _, err := common.FindExecutable("ffmpeg", opts.FFmpegLocation); err == nil {
+			opts.RemuxVideo = "mp4"
+		}
+	}
+	return opts
+}
 
 func Download(ctx context.Context, client *http.Client, res *extractor.Result, opts common.DownloadOptions) error {
 	if res == nil {
@@ -27,13 +41,14 @@ func Download(ctx context.Context, client *http.Client, res *extractor.Result, o
 		if filePath == "-" || opts.ToStdout {
 			return nil
 		}
+		ppOpts := effectivePostProcOpts(filePath, opts)
 		return postprocessor.RunPipeline(ctx, &postprocessor.MediaInfo{
 			FilePath:     filePath,
 			Title:        res.Video.Title,
 			ThumbnailURL: res.Video.ThumbnailURL,
 			Referer:      res.Video.Referer,
 			HTTPClient:   client,
-		}, opts)
+		}, ppOpts)
 
 	case extractor.ResultTypeImage:
 		if res.Image == nil {

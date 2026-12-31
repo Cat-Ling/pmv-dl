@@ -20,7 +20,7 @@ import (
 )
 
 var (
-	reGenericDirectExt   = regexp.MustCompile(`(?i)\.(?:m3u8|mp4|webm|mkv|mov|flv|avi|m4v|ts|mp3|m4a|ogg|opus|wav|flac)(?:[?#]|$)`)
+	reGenericDirectExt   = regexp.MustCompile(`(?i)\.(?:m3u8|mpd|mp4|webm|mkv|mov|flv|avi|m4v|ts|mp3|m4a|ogg|opus|wav|flac)(?:[?#]|$)`)
 	reGenericJSONLD      = regexp.MustCompile(`(?is)<script[^>]*type=["']application/ld\+json["'][^>]*>(.*?)</script>`)
 	reGenericOGVideo     = regexp.MustCompile(`(?is)<meta[^>]+property=["']og:video(?::(?:url|secure_url))?["'][^>]+content=["'](.*?)["']\s*(?:/?>|[a-zA-Z_-]+=)`)
 	reGenericTwitterStrm = regexp.MustCompile(`(?is)<meta[^>]+(?:name|property)=["']twitter:player:stream["'][^>]+(?:content|value)=["'](.*?)["']\s*(?:/?>|[a-zA-Z_-]+=)`)
@@ -34,7 +34,7 @@ var (
 	reGenericVideoJS     = regexp.MustCompile(`(?is)videojs\s*\([^)]*\)\.src\s*\(\s*\[?\s*\{[^}]*src\s*:\s*["']([^"']+)["']`)
 	reGenericBunnyCDN    = regexp.MustCompile(`https?://(vz-[a-zA-Z0-9-]+\.b-cdn\.net)/([0-9a-fA-F-]{36})/`)
 	reGenericM3U8InPage  = regexp.MustCompile(`https?://[^"'\s\\<>]+\.m3u8(?:\?[^"'\s\\<>]*)?`)
-	reGenericVideoInPage = regexp.MustCompile(`(?i)["']?([a-zA-Z0-9_-]{1,32})["']?\s*[:=]\s*["']((?:https?:)?//[^"'\s\\<>]+\.(?:mp4|webm|mkv|mov|flv|m3u8)(?:\?[^"'\s\\<>]*)?)["']`)
+	reGenericVideoInPage = regexp.MustCompile(`(?i)["']?([a-zA-Z0-9_-]{1,32})["']?\s*[:=]\s*["']((?:https?:)?//[^"'\s\\<>]+\.(?:mp4|webm|mkv|mov|flv|m3u8|mpd)(?:\?[^"'\s\\<>]*)?)["']`)
 	reGenericRefresh     = regexp.MustCompile(`(?i)<meta[^>]+http-equiv=["']refresh["'][^>]+content=["'][^;]+;\s*url=['"]?([^'">\s]+)["']?`)
 	reGenericIframeSrc   = regexp.MustCompile(`(?is)<iframe\b[^>]+?\bsrc\s*=\s*["']([^"']+)["']`)
 	reGenericTitle       = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
@@ -249,7 +249,22 @@ func (g *GenericExtractor) extractWithRedirectDepth(ctx context.Context, client 
 
 	trimmedPrefix := bytes.TrimSpace(prefix)
 	isM3U8 := bytes.HasPrefix(trimmedPrefix, []byte("#EXTM3U"))
-	if !isM3U8 && !isHTML(prefix) {
+	isMPD := bytes.Contains(trimmedPrefix, []byte("<MPD"))
+	if !isM3U8 && !isMPD && !isHTML(prefix) {
+		resp.Body.Close()
+		cancel()
+		return &Result{
+			Type: ResultTypeVideo,
+			Video: &VideoResult{
+				Title:     g.directTitle(targetURL, dispName, referer),
+				PageURL:   urlStr,
+				StreamURL: urlStr,
+				Referer:   referer,
+			},
+		}, nil
+	}
+
+	if isMPD {
 		resp.Body.Close()
 		cancel()
 		return &Result{
