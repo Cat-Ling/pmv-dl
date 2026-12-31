@@ -20,6 +20,8 @@ Run `./pmv-dl -list-extractors` to see all supported sites (PMVHaven, PMVClub/Go
 | `-q`, `-quiet` | `false` | Suppress non-error info and progress |
 | `-quality` | `1080` | `1080`, `720`, `480`, `360`, `best`, `low` |
 | `-threads` | `4` | Concurrent segment/image workers (`1-16`) |
+| `-download-archive` | `""` | Record downloaded URLs and skip items already in file |
+| `-force-overwrites` | `false` | Re-download and overwrite existing output files |
 | `-r`, `-limit-rate` | `""` | Max rate in bytes/s (e.g. `500K`, `2M`) |
 | `-cookies` | `""` | Netscape cookies file path or raw cookie string |
 | `-cookies-from-browser` | `""` | Browser spec (e.g. `chrome`, `firefox`, `chrome:Default`) |

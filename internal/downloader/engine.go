@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -34,27 +35,57 @@ func Download(ctx context.Context, client *http.Client, res *extractor.Result, o
 		if res.Video == nil {
 			return fmt.Errorf("video result is missing")
 		}
-		filePath, err := DownloadVideo(ctx, client, res.Video, opts)
+		archiveKey := ArchiveKeyForVideo(res.Video)
+		if !opts.ToStdout {
+			if found, err := ArchiveContains(opts.DownloadArchive, archiveKey); err != nil {
+				return fmt.Errorf("failed to read download archive %s: %w", opts.DownloadArchive, err)
+			} else if found {
+				if !opts.Quiet {
+					fmt.Fprintf(os.Stderr, "Already in archive: %s\n", archiveKey)
+				}
+				return nil
+			}
+		}
+		filePath, skipped, err := downloadVideo(ctx, client, res.Video, opts)
 		if err != nil {
 			return err
 		}
 		if filePath == "-" || opts.ToStdout {
 			return nil
 		}
-		ppOpts := effectivePostProcOpts(filePath, opts)
-		return postprocessor.RunPipeline(ctx, &postprocessor.MediaInfo{
-			FilePath:     filePath,
-			Title:        res.Video.Title,
-			ThumbnailURL: res.Video.ThumbnailURL,
-			Referer:      res.Video.Referer,
-			HTTPClient:   client,
-		}, ppOpts)
+		if !skipped {
+			ppOpts := effectivePostProcOpts(filePath, opts)
+			if err := postprocessor.RunPipeline(ctx, &postprocessor.MediaInfo{
+				FilePath:     filePath,
+				Title:        res.Video.Title,
+				ThumbnailURL: res.Video.ThumbnailURL,
+				Referer:      res.Video.Referer,
+				HTTPClient:   client,
+			}, ppOpts); err != nil {
+				return err
+			}
+		}
+		return ArchiveRecord(opts.DownloadArchive, archiveKey)
 
 	case extractor.ResultTypeImage:
 		if res.Image == nil {
 			return fmt.Errorf("image result is missing")
 		}
-		return DownloadImage(ctx, client, res.Image, opts)
+		archiveKey := ArchiveKeyForImage(res.Image)
+		if !opts.ToStdout {
+			if found, err := ArchiveContains(opts.DownloadArchive, archiveKey); err != nil {
+				return fmt.Errorf("failed to read download archive %s: %w", opts.DownloadArchive, err)
+			} else if found {
+				if !opts.Quiet {
+					fmt.Fprintf(os.Stderr, "Already in archive: %s\n", archiveKey)
+				}
+				return nil
+			}
+		}
+		if err := DownloadImage(ctx, client, res.Image, opts); err != nil {
+			return err
+		}
+		return ArchiveRecord(opts.DownloadArchive, archiveKey)
 
 	case extractor.ResultTypePlaylist:
 		if res.Playlist == nil {

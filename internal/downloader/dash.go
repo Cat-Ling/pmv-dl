@@ -536,31 +536,44 @@ func SelectDASHRepresentation(reps []DASHRepresentation, quality string, isAudio
 
 // DownloadDASH downloads a VOD MPEG-DASH manifest natively or via ffmpeg.
 func DownloadDASH(ctx context.Context, client *http.Client, vr *extractor.VideoResult, manifestURL *url.URL, manifestBytes []byte, opts common.DownloadOptions) (string, error) {
+	out, _, err := downloadDASH(ctx, client, vr, manifestURL, manifestBytes, opts)
+	return out, err
+}
+
+func downloadDASH(ctx context.Context, client *http.Client, vr *extractor.VideoResult, manifestURL *url.URL, manifestBytes []byte, opts common.DownloadOptions) (string, bool, error) {
 	ed := SelectDownloader("dash", opts.Downloader)
 	if ed == "" {
 		ed = "native"
 	}
 	if !isValidDownloaderName(ed) {
-		return "", fmt.Errorf("unsupported downloader %q; supported: native, ffmpeg, aria2c, curl, wget", ed)
+		return "", false, fmt.Errorf("unsupported downloader %q; supported: native, ffmpeg, aria2c, curl, wget", ed)
 	}
 
 	if ed == "ffmpeg" {
+		if !opts.ToStdout && !opts.ForceOverwrites {
+			if existing := existingOutputFile(opts.OutputDir, vr.Title, ".mp4", opts); existing != "" {
+				if !opts.Quiet {
+					fmt.Fprintf(os.Stderr, "Already downloaded: %s\n", existing)
+				}
+				return existing, true, nil
+			}
+		}
 		argsMap := ParseDownloaderArgs(opts.DownloaderArgs...)
 		inputArgs, extraArgs := externalArgsFor(argsMap, ed)
 		outputFile := filepath.Join(opts.OutputDir, vr.Title+".mp4")
 		extVR := buildExternalVR(client, vr, manifestURL)
 		if err := RunFFmpegDownloader(ctx, &extVR, manifestURL.String(), outputFile, opts.ToStdout, inputArgs, extraArgs, opts.FFmpegLocation); err != nil {
-			return "", err
+			return "", false, err
 		}
 		if opts.ToStdout {
-			return "-", nil
+			return "-", false, nil
 		}
-		return outputFile, nil
+		return outputFile, false, nil
 	}
 
 	manifest, err := ParseDASHManifest(manifestBytes, manifestURL)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 
 	vidRep := SelectDASHRepresentation(manifest.Video, opts.Quality, false)
@@ -568,28 +581,39 @@ func DownloadDASH(ctx context.Context, client *http.Client, vr *extractor.VideoR
 
 	if opts.ToStdout {
 		if ed == "aria2c" {
-			return "", errors.New("aria2c does not support streaming to stdout; use -downloader native, ffmpeg, curl, or wget")
+			return "", false, errors.New("aria2c does not support streaming to stdout; use -downloader native, ffmpeg, curl, or wget")
 		}
 		rep := vidRep
 		if rep == nil {
 			rep = audRep
 		}
 		if err := streamDASHRepToStdout(ctx, client, vr, rep, opts); err != nil {
-			return "", err
+			return "", false, err
 		}
-		return "-", nil
+		return "-", false, nil
 	}
 
 	ext := ".mp4"
 	if vidRep == nil && audRep != nil {
 		ext = ".m4a"
 	}
-	outputFile := nextAvailableOutputPath(opts.OutputDir, vr.Title, ext)
+	if !opts.ForceOverwrites {
+		if existing := existingOutputFile(opts.OutputDir, vr.Title, ext, opts); existing != "" {
+			if !opts.Quiet {
+				fmt.Fprintf(os.Stderr, "Already downloaded: %s\n", existing)
+			}
+			return existing, true, nil
+		}
+	}
+	outputFile := filepath.Join(opts.OutputDir, vr.Title+ext)
+	if !opts.ForceOverwrites {
+		outputFile = nextAvailableOutputPath(opts.OutputDir, vr.Title, ext)
+	}
 
 	if vidRep != nil && audRep != nil {
 		ffmpegBin, err := common.FindExecutable("ffmpeg", opts.FFmpegLocation)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		vidTmp := filepath.Join(opts.OutputDir, fmt.Sprintf(".%s.dash_video.tmp.mp4", vr.Title))
 		audTmp := filepath.Join(opts.OutputDir, fmt.Sprintf(".%s.dash_audio.tmp.m4a", vr.Title))
@@ -597,18 +621,18 @@ func DownloadDASH(ctx context.Context, client *http.Client, vr *extractor.VideoR
 		defer os.Remove(audTmp)
 
 		if err := downloadDASHRepToFile(ctx, client, vr, vidRep, vidTmp, ed, opts, "video"); err != nil {
-			return "", fmt.Errorf("DASH video track failed: %w", err)
+			return "", false, fmt.Errorf("DASH video track failed: %w", err)
 		}
 		if err := downloadDASHRepToFile(ctx, client, vr, audRep, audTmp, ed, opts, "audio"); err != nil {
-			return "", fmt.Errorf("DASH audio track failed: %w", err)
+			return "", false, fmt.Errorf("DASH audio track failed: %w", err)
 		}
 		if err := muxVideoAndAudio(ctx, ffmpegBin, vidTmp, audTmp, outputFile); err != nil {
-			return "", err
+			return "", false, err
 		}
 		if !opts.Quiet {
 			fmt.Fprintf(os.Stderr, "Success: %s saved to %s\n", filepath.Base(outputFile), outputFile)
 		}
-		return outputFile, nil
+		return outputFile, false, nil
 	}
 
 	rep := vidRep
@@ -616,12 +640,12 @@ func DownloadDASH(ctx context.Context, client *http.Client, vr *extractor.VideoR
 		rep = audRep
 	}
 	if err := downloadDASHRepToFile(ctx, client, vr, rep, outputFile, ed, opts, "media"); err != nil {
-		return "", err
+		return "", false, err
 	}
 	if !opts.Quiet {
 		fmt.Fprintf(os.Stderr, "Success: %s saved to %s\n", filepath.Base(outputFile), outputFile)
 	}
-	return outputFile, nil
+	return outputFile, false, nil
 }
 
 func streamDASHRepToStdout(ctx context.Context, client *http.Client, vr *extractor.VideoResult, rep *DASHRepresentation, opts common.DownloadOptions) error {

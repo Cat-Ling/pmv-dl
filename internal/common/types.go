@@ -40,8 +40,10 @@ type DownloadOptions struct {
 	DownloaderArgs []string // repeatable args specs (e.g. "ffmpeg:-loglevel warning")
 
 	// Piping & output control
-	ToStdout bool // true when output is "-" or -o -
-	Quiet    bool // suppress non-error info/progress output on stderr
+	ToStdout        bool   // true when output is "-" or -o -
+	Quiet           bool   // suppress non-error info/progress output on stderr
+	DownloadArchive string // path to archive file recording downloaded URLs
+	ForceOverwrites bool   // re-download and overwrite existing output files
 
 	// Postprocessing options
 	ExtractAudio   bool     // -x, --extract-audio

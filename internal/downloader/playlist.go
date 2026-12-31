@@ -77,6 +77,22 @@ func DownloadPlaylist(ctx context.Context, client *http.Client, pr *extractor.Pl
 			fmt.Fprintf(os.Stderr, "[%d/%d] Processing %s: %s\n", idx+1, len(filteredEntries), entry.Type, entry.Title)
 		}
 
+		entryKey := ArchiveKeyForURL(entry.URL)
+		if entryKey == "" {
+			entryKey = ArchiveKeyForURL(entry.StreamURL)
+		}
+		if !toStdout && entryKey != "" {
+			if found, err := ArchiveContains(opts.DownloadArchive, entryKey); err != nil {
+				log.Printf("Warning: failed to read download archive %s: %v", opts.DownloadArchive, err)
+			} else if found {
+				if !opts.Quiet {
+					fmt.Fprintf(os.Stderr, "Already in archive: %s\n", entryKey)
+				}
+				succeeded++
+				continue
+			}
+		}
+
 		switch entry.Type {
 		case extractor.ResultTypeVideo:
 			var vr *extractor.VideoResult
@@ -124,7 +140,7 @@ func DownloadPlaylist(ctx context.Context, client *http.Client, pr *extractor.Pl
 			if !toStdout {
 				itemOpts.OutputDir = playlistDir
 			}
-			filePath, err := DownloadVideo(ctx, client, vr, itemOpts)
+			filePath, skipped, err := downloadVideo(ctx, client, vr, itemOpts)
 			if err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
@@ -133,7 +149,8 @@ func DownloadPlaylist(ctx context.Context, client *http.Client, pr *extractor.Pl
 				failed++
 			} else {
 				succeeded++
-				if filePath != "" && filePath != "-" && !itemOpts.ToStdout {
+				ppFailed := false
+				if !skipped && filePath != "" && filePath != "-" && !itemOpts.ToStdout {
 					ppOpts := effectivePostProcOpts(filePath, itemOpts)
 					if ppErr := postprocessor.RunPipeline(ctx, &postprocessor.MediaInfo{
 						FilePath:     filePath,
@@ -143,6 +160,16 @@ func DownloadPlaylist(ctx context.Context, client *http.Client, pr *extractor.Pl
 						HTTPClient:   client,
 					}, ppOpts); ppErr != nil {
 						log.Printf("Warning: postprocessing failed for %s: %v", entry.Title, ppErr)
+						ppFailed = true
+					}
+				}
+				if !ppFailed && !toStdout {
+					recKey := ArchiveKeyForVideo(vr)
+					if recKey == "" {
+						recKey = entryKey
+					}
+					if err := ArchiveRecord(opts.DownloadArchive, recKey); err != nil {
+						log.Printf("Warning: failed to update download archive %s: %v", opts.DownloadArchive, err)
 					}
 				}
 			}
@@ -200,6 +227,15 @@ func DownloadPlaylist(ctx context.Context, client *http.Client, pr *extractor.Pl
 				failed++
 			} else {
 				succeeded++
+				if !toStdout {
+					recKey := ArchiveKeyForImage(ir)
+					if recKey == "" {
+						recKey = entryKey
+					}
+					if err := ArchiveRecord(opts.DownloadArchive, recKey); err != nil {
+						log.Printf("Warning: failed to update download archive %s: %v", opts.DownloadArchive, err)
+					}
+				}
 			}
 
 		default:

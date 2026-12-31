@@ -196,6 +196,8 @@ func printUsage(w io.Writer, ver string) {
 	fmt.Fprintln(w, "  -o, -output DIR                            Output directory, or '-' for stdout (default .)")
 	fmt.Fprintln(w, "  -quality QUALITY                           Target quality: 1080, 720, 480, 360, best, low (default 1080)")
 	fmt.Fprintln(w, "  -threads N                                 Concurrent segment/image workers, 1-16 (default 4)")
+	fmt.Fprintln(w, "  -download-archive FILE                     Record downloaded URLs and skip items already in FILE")
+	fmt.Fprintln(w, "  -force-overwrites                          Re-download and overwrite existing output files")
 
 	fmt.Fprintln(w, "\nNetwork & Authentication:")
 	fmt.Fprintln(w, "  -r, -limit-rate RATE                       Max download rate in bytes/s (e.g. 500K, 2M)")
@@ -272,6 +274,8 @@ func run(ctx context.Context, rawArgs []string, stdout, stderr io.Writer, client
 
 	quality := fs.String("quality", "1080", "Video quality (1080, 720, 480, 360, best, low)")
 	threads := fs.Int("threads", common.DefaultThreads, "Number of concurrent segment/image downloads (1-16)")
+	downloadArchive := fs.String("download-archive", "", "Record downloaded URLs and skip items already in FILE")
+	forceOverwrites := fs.Bool("force-overwrites", false, "Re-download and overwrite existing output files")
 
 	fs.StringVar(&rateLimit, "limit-rate", "", "Maximum download rate in bytes per second (e.g., 500K, 2M)")
 	fs.StringVar(&rateLimit, "r", "", "Alias for -limit-rate")
@@ -426,6 +430,8 @@ func run(ctx context.Context, rawArgs []string, stdout, stderr io.Writer, client
 		DownloaderArgs:     downloaderArgs,
 		ToStdout:           toStdout,
 		Quiet:              quiet,
+		DownloadArchive:    *downloadArchive,
+		ForceOverwrites:    *forceOverwrites,
 		ExtractAudio:       extractAudio,
 		AudioFormat:        *audioFormat,
 		AudioQuality:       *audioQuality,

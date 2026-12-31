@@ -16,18 +16,20 @@ import (
 )
 
 func DownloadImageFile(ctx context.Context, client *http.Client, imgURL string, referer string, destPath string) error {
-	return downloadImageFileWithOpts(ctx, client, imgURL, referer, nil, destPath, nil, false)
+	return downloadImageFileWithOpts(ctx, client, imgURL, referer, nil, destPath, nil, false, false)
 }
 
-func downloadImageFileWithOpts(ctx context.Context, client *http.Client, imgURL string, referer string, headers map[string]string, destPath string, limiter *common.RateLimiter, quiet bool) error {
+func downloadImageFileWithOpts(ctx context.Context, client *http.Client, imgURL string, referer string, headers map[string]string, destPath string, limiter *common.RateLimiter, quiet bool, forceOverwrites bool) error {
 	imgURL = strings.ReplaceAll(imgURL, "https://media.goonchan.org/", "https://test-media.goonchan.org/")
 
-	info, err := os.Stat(destPath)
-	if err == nil && !info.IsDir() && info.Size() > 0 {
-		if !quiet {
-			fmt.Fprintf(os.Stderr, "Already downloaded image: %s\n", destPath)
+	if !forceOverwrites {
+		info, err := os.Stat(destPath)
+		if err == nil && !info.IsDir() && info.Size() > 0 {
+			if !quiet {
+				fmt.Fprintf(os.Stderr, "Already downloaded image: %s\n", destPath)
+			}
+			return nil
 		}
-		return nil
 	}
 
 	waitTime := time.Second
@@ -205,7 +207,7 @@ func DownloadImage(ctx context.Context, client *http.Client, ir *extractor.Image
 				}
 				dest := filepath.Join(outDir, fileName)
 
-				if err := downloadImageFileWithOpts(dlCtx, client, u, ir.Referer, ir.Headers, dest, limiter, opts.Quiet); err != nil {
+				if err := downloadImageFileWithOpts(dlCtx, client, u, ir.Referer, ir.Headers, dest, limiter, opts.Quiet, opts.ForceOverwrites); err != nil {
 					select {
 					case errChan <- err:
 					default:

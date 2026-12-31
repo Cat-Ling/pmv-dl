@@ -156,13 +156,13 @@ func muxVideoAndAudio(ctx context.Context, ffmpegBin, videoPath, audioPath, outp
 	return nil
 }
 
-func dispatchDirectDownload(ctx context.Context, client *http.Client, vr *extractor.VideoResult, targetURL *url.URL, opts common.DownloadOptions) (string, error) {
+func dispatchDirectDownload(ctx context.Context, client *http.Client, vr *extractor.VideoResult, targetURL *url.URL, opts common.DownloadOptions) (string, bool, error) {
 	ed := SelectDownloader("http", opts.Downloader)
 	if ed == "" {
 		ed = "native"
 	}
 	if !isValidDownloaderName(ed) {
-		return "", fmt.Errorf("unsupported downloader %q; supported: native, ffmpeg, aria2c, curl, wget", ed)
+		return "", false, fmt.Errorf("unsupported downloader %q; supported: native, ffmpeg, aria2c, curl, wget", ed)
 	}
 	if ed == "native" {
 		return downloadDirectVideo(ctx, client, vr, targetURL, opts)
@@ -176,6 +176,14 @@ func dispatchDirectDownload(ctx context.Context, client *http.Client, vr *extrac
 		rawExt = "mp4"
 	}
 	targetExt := common.SanitizeExtension(rawExt, "mp4")
+	if !opts.ToStdout && !opts.ForceOverwrites {
+		if existing := existingOutputFile(opts.OutputDir, vr.Title, targetExt, opts); existing != "" {
+			if !opts.Quiet {
+				fmt.Fprintf(os.Stderr, "Already downloaded: %s\n", existing)
+			}
+			return existing, true, nil
+		}
+	}
 	outputFile := filepath.Join(opts.OutputDir, vr.Title+targetExt)
 
 	extVR := buildExternalVR(client, vr, targetURL)
@@ -183,44 +191,49 @@ func dispatchDirectDownload(ctx context.Context, client *http.Client, vr *extrac
 	switch ed {
 	case "ffmpeg":
 		if err := RunFFmpegDownloader(ctx, &extVR, targetURL.String(), outputFile, opts.ToStdout, inputArgs, extraArgs, opts.FFmpegLocation); err != nil {
-			return "", err
+			return "", false, err
 		}
 		if opts.ToStdout {
-			return "-", nil
+			return "-", false, nil
 		}
-		return outputFile, nil
+		return outputFile, false, nil
 	case "aria2c":
 		if opts.ToStdout {
-			return "", fmt.Errorf("aria2c does not support streaming to stdout; use -downloader native, ffmpeg, curl, or wget")
+			return "", false, fmt.Errorf("aria2c does not support streaming to stdout; use -downloader native, ffmpeg, curl, or wget")
 		}
 		if err := RunAria2cDownloader(ctx, &extVR, targetURL.String(), outputFile, extraArgs, opts.RateLimit, false); err != nil {
-			return "", err
+			return "", false, err
 		}
-		return outputFile, nil
+		return outputFile, false, nil
 	case "curl":
 		if err := RunCurlDownloader(ctx, &extVR, targetURL.String(), outputFile, opts.ToStdout, extraArgs, opts.RateLimit, opts.Quiet); err != nil {
-			return "", err
+			return "", false, err
 		}
 		if opts.ToStdout {
-			return "-", nil
+			return "-", false, nil
 		}
-		return outputFile, nil
+		return outputFile, false, nil
 	case "wget":
 		if err := RunWgetDownloader(ctx, &extVR, targetURL.String(), outputFile, opts.ToStdout, extraArgs, opts.RateLimit, opts.Quiet); err != nil {
-			return "", err
+			return "", false, err
 		}
 		if opts.ToStdout {
-			return "-", nil
+			return "-", false, nil
 		}
-		return outputFile, nil
+		return outputFile, false, nil
 	default:
-		return "", fmt.Errorf("unsupported downloader %q; supported: native, ffmpeg, aria2c, curl, wget", ed)
+		return "", false, fmt.Errorf("unsupported downloader %q; supported: native, ffmpeg, aria2c, curl, wget", ed)
 	}
 }
 
 func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.VideoResult, opts common.DownloadOptions) (string, error) {
+	out, _, err := downloadVideo(ctx, client, vr, opts)
+	return out, err
+}
+
+func downloadVideo(ctx context.Context, client *http.Client, vr *extractor.VideoResult, opts common.DownloadOptions) (string, bool, error) {
 	if vr == nil {
-		return "", fmt.Errorf("video result is nil")
+		return "", false, fmt.Errorf("video result is nil")
 	}
 
 	outDir := opts.OutputDir
@@ -232,7 +245,7 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 		opts.ToStdout = true
 	} else {
 		if err := os.MkdirAll(outDir, 0755); err != nil {
-			return "", fmt.Errorf("failed to create output directory %s: %w", outDir, err)
+			return "", false, fmt.Errorf("failed to create output directory %s: %w", outDir, err)
 		}
 	}
 
@@ -241,7 +254,7 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 
 	streamURL, err := common.ValidateRemoteURL(vr.StreamURL)
 	if err != nil {
-		return "", fmt.Errorf("invalid stream URL %q: %w", vr.StreamURL, err)
+		return "", false, fmt.Errorf("invalid stream URL %q: %w", vr.StreamURL, err)
 	}
 
 	if isDirectVideoURL(streamURL) {
@@ -251,10 +264,10 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 	manifestBytes, finalURL, err := common.FetchBytesWithHeadersRetry(ctx, client, streamURL.String(), vr.Referer, vr.Headers, common.MaxPlaylistBytes, common.DefaultTimeout)
 	if err != nil {
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return "", false, ctx.Err()
 		}
 		if common.IsManifestExtension(common.DetermineExt(streamURL.Path, "")) {
-			return "", fmt.Errorf("failed to fetch manifest %s: %w", streamURL.String(), err)
+			return "", false, fmt.Errorf("failed to fetch manifest %s: %w", streamURL.String(), err)
 		}
 		return dispatchDirectDownload(ctx, client, vr, streamURL, opts)
 	}
@@ -267,7 +280,7 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 	}
 
 	if IsDASHManifest(streamURL, manifestBytes) {
-		return DownloadDASH(ctx, client, vr, streamURL, manifestBytes, opts)
+		return downloadDASH(ctx, client, vr, streamURL, manifestBytes, opts)
 	}
 
 	playlist, listType, err := DecodeHLSPlaylist(manifestBytes)
@@ -280,7 +293,7 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 		ed = "native"
 	}
 	if !isValidDownloaderName(ed) {
-		return "", fmt.Errorf("unsupported downloader %q; supported: native, ffmpeg, aria2c, curl, wget", ed)
+		return "", false, fmt.Errorf("unsupported downloader %q; supported: native, ffmpeg, aria2c, curl, wget", ed)
 	}
 
 	argsMap := ParseDownloaderArgs(opts.DownloaderArgs...)
@@ -298,7 +311,7 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 		masterPl = playlist.(*m3u8.MasterPlaylist)
 		bestVariant := SelectVariant(masterPl.Variants, quality)
 		if bestVariant == nil {
-			return "", fmt.Errorf("no valid stream variants found in master playlist")
+			return "", false, fmt.Errorf("no valid stream variants found in master playlist")
 		}
 		if bestVariant.Resolution != "" {
 			selectedRes = bestVariant.Resolution
@@ -307,7 +320,7 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 
 		chunklistURL, err = common.ResolveURL(streamURL, bestVariant.URI)
 		if err != nil {
-			return "", fmt.Errorf("failed to resolve chunklist URL: %w", err)
+			return "", false, fmt.Errorf("failed to resolve chunklist URL: %w", err)
 		}
 
 	case m3u8.MEDIA:
@@ -316,11 +329,19 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 		chunklistURL = streamURL
 
 	default:
-		return "", fmt.Errorf("unsupported playlist type: %v", listType)
+		return "", false, fmt.Errorf("unsupported playlist type: %v", listType)
 	}
 
 	// ffmpeg handles HLS natively, including separate audio renditions and DRM-adjacent formats.
 	if ed == "ffmpeg" {
+		if !opts.ToStdout && !opts.ForceOverwrites {
+			if existing := existingOutputFile(outDir, vr.Title, ".mp4", opts); existing != "" {
+				if !opts.Quiet {
+					fmt.Fprintf(os.Stderr, "Already downloaded: %s\n", existing)
+				}
+				return existing, true, nil
+			}
+		}
 		ffmpegInputURL := chunklistURL
 		if masterPl != nil && audioAlt != nil {
 			ffmpegInputURL = streamURL
@@ -331,58 +352,66 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 		outputFile := filepath.Join(outDir, vr.Title+".mp4")
 		extVR := buildExternalVR(client, vr, ffmpegInputURL)
 		if err := RunFFmpegDownloader(ctx, &extVR, ffmpegInputURL.String(), outputFile, opts.ToStdout, inputArgs, extraArgs, opts.FFmpegLocation); err != nil {
-			return "", err
+			return "", false, err
 		}
 		if opts.ToStdout {
-			return "-", nil
+			return "-", false, nil
 		}
-		return outputFile, nil
+		return outputFile, false, nil
 	}
 
 	if mediaPl == nil {
 		var finalChunkURL *url.URL
 		chunkBytes, finalChunkURL, err = common.FetchBytesWithHeadersRetry(ctx, client, chunklistURL.String(), vr.Referer, vr.Headers, common.MaxPlaylistBytes, common.DefaultTimeout)
 		if err != nil {
-			return "", fmt.Errorf("failed to fetch chunklist: %w", err)
+			return "", false, fmt.Errorf("failed to fetch chunklist: %w", err)
 		}
 		if finalChunkURL != nil {
 			chunklistURL = finalChunkURL
 		}
 		mediaPl, err = DecodeMediaPlaylist(chunkBytes)
 		if err != nil {
-			return "", fmt.Errorf("failed to decode chunklist: %w", err)
+			return "", false, fmt.Errorf("failed to decode chunklist: %w", err)
 		}
 	}
 
 	segments, isFMP4, err := ResolveHLSSegments(chunkBytes, mediaPl)
 	if err != nil {
-		return "", fmt.Errorf("unsupported HLS stream format: %w", err)
+		return "", false, fmt.Errorf("unsupported HLS stream format: %w", err)
 	}
 
 	// Separate audio rendition: download both tracks and mux with ffmpeg.
 	if audioAlt != nil && !opts.ToStdout {
+		if !opts.ForceOverwrites {
+			if existing := existingOutputFile(outDir, vr.Title, ".mp4", opts); existing != "" {
+				if !opts.Quiet {
+					fmt.Fprintf(os.Stderr, "Already downloaded: %s\n", existing)
+				}
+				return existing, true, nil
+			}
+		}
 		ffmpegBin, err := common.FindExecutable("ffmpeg", opts.FFmpegLocation)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		audioPlURL, err := common.ResolveURL(streamURL, audioAlt.URI)
 		if err != nil {
-			return "", fmt.Errorf("failed to resolve audio rendition URL: %w", err)
+			return "", false, fmt.Errorf("failed to resolve audio rendition URL: %w", err)
 		}
 		audioBytes, finalAudioURL, err := common.FetchBytesWithHeadersRetry(ctx, client, audioPlURL.String(), vr.Referer, vr.Headers, common.MaxPlaylistBytes, common.DefaultTimeout)
 		if err != nil {
-			return "", fmt.Errorf("failed to fetch audio rendition playlist: %w", err)
+			return "", false, fmt.Errorf("failed to fetch audio rendition playlist: %w", err)
 		}
 		if finalAudioURL != nil {
 			audioPlURL = finalAudioURL
 		}
 		audioPl, err := DecodeMediaPlaylist(audioBytes)
 		if err != nil {
-			return "", fmt.Errorf("failed to decode audio rendition playlist: %w", err)
+			return "", false, fmt.Errorf("failed to decode audio rendition playlist: %w", err)
 		}
 		audioSegs, audioIsFMP4, err := ResolveHLSSegments(audioBytes, audioPl)
 		if err != nil {
-			return "", fmt.Errorf("unsupported HLS audio rendition: %w", err)
+			return "", false, fmt.Errorf("unsupported HLS audio rendition: %w", err)
 		}
 
 		vExt := ".ts"
@@ -393,25 +422,28 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 		if audioIsFMP4 {
 			aExt = ".m4a"
 		}
-		outputFile := nextAvailableOutputPath(outDir, vr.Title, ".mp4")
+		outputFile := filepath.Join(outDir, vr.Title+".mp4")
+		if !opts.ForceOverwrites {
+			outputFile = nextAvailableOutputPath(outDir, vr.Title, ".mp4")
+		}
 		vidTmp := filepath.Join(outDir, fmt.Sprintf(".%s.hls_video.tmp%s", vr.Title, vExt))
 		audTmp := filepath.Join(outDir, fmt.Sprintf(".%s.hls_audio.tmp%s", vr.Title, aExt))
 		defer os.Remove(vidTmp)
 		defer os.Remove(audTmp)
 
 		if _, err := downloadHLSTrack(ctx, client, vr, chunklistURL, segments, isFMP4, false, vidTmp, ed, extraArgs, selectedRes, opts); err != nil {
-			return "", fmt.Errorf("HLS video track failed: %w", err)
+			return "", false, fmt.Errorf("HLS video track failed: %w", err)
 		}
 		if _, err := downloadHLSTrack(ctx, client, vr, audioPlURL, audioSegs, audioIsFMP4, true, audTmp, ed, extraArgs, "audio", opts); err != nil {
-			return "", fmt.Errorf("HLS audio track failed: %w", err)
+			return "", false, fmt.Errorf("HLS audio track failed: %w", err)
 		}
 		if err := muxVideoAndAudio(ctx, ffmpegBin, vidTmp, audTmp, outputFile); err != nil {
-			return "", err
+			return "", false, err
 		}
 		if !opts.Quiet {
 			fmt.Fprintf(os.Stderr, "Success: %s saved to %s\n", filepath.Base(outputFile), outputFile)
 		}
-		return outputFile, nil
+		return outputFile, false, nil
 	}
 
 	targetExt := ".ts"
@@ -420,52 +452,79 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 	}
 
 	if opts.ToStdout {
-		return downloadHLSTrack(ctx, client, vr, chunklistURL, segments, isFMP4, false, "", ed, extraArgs, selectedRes, opts)
+		out, err := downloadHLSTrack(ctx, client, vr, chunklistURL, segments, isFMP4, false, "", ed, extraArgs, selectedRes, opts)
+		return out, false, err
 	}
 
-	// Dedup check against existing files matching the base title.
-	var existingFiles []string
 	baseTitle := vr.Title
 	outputFile := filepath.Join(outDir, baseTitle+targetExt)
-	title := baseTitle
-	for counter := 1; ; counter++ {
-		info, err := os.Stat(outputFile)
-		if os.IsNotExist(err) {
-			break
-		}
-		if err != nil {
-			return "", fmt.Errorf("failed to inspect output path %s: %w", outputFile, err)
-		}
-		if !info.IsDir() && info.Size() > 0 {
-			existingFiles = append(existingFiles, outputFile)
-		}
-		title = fmt.Sprintf("%s_%d", baseTitle, counter)
-		outputFile = filepath.Join(outDir, title+targetExt)
-	}
 
-	// Only run Range dedup on unencrypted non-byte-range TS streams.
-	if len(existingFiles) > 0 && !isFMP4 && segments[0].KeyMethod == "NONE" && segments[0].ByteRange == nil {
-		var validSegments []*m3u8.MediaSegment
-		for _, s := range mediaPl.Segments {
-			if s != nil && strings.TrimSpace(s.URI) != "" {
-				validSegments = append(validSegments, s)
+	if !opts.ForceOverwrites {
+		finalExt := resolvedFinalExt(targetExt, opts)
+		if finalExt != ".ts" {
+			if existing := existingOutputFile(outDir, baseTitle, targetExt, opts); existing != "" {
+				if !opts.Quiet {
+					fmt.Fprintf(os.Stderr, "Already downloaded: %s\n", existing)
+				}
+				return existing, true, nil
+			}
+			if !isFMP4 {
+				// Auto-remuxed or post-processed TS: download to base .ts name cleanly.
+				outputFile = filepath.Join(outDir, baseTitle+targetExt)
+			} else {
+				outputFile = nextAvailableOutputPath(outDir, baseTitle, targetExt)
+			}
+		} else {
+			// Raw .ts output: scan existing files and byte-probe unencrypted non-byte-range streams.
+			var existingFiles []string
+			title := baseTitle
+			for counter := 1; ; counter++ {
+				info, err := os.Stat(outputFile)
+				if os.IsNotExist(err) {
+					break
+				}
+				if err != nil {
+					return "", false, fmt.Errorf("failed to inspect output path %s: %w", outputFile, err)
+				}
+				if !info.IsDir() && info.Size() > 0 {
+					existingFiles = append(existingFiles, outputFile)
+				}
+				title = fmt.Sprintf("%s_%d", baseTitle, counter)
+				outputFile = filepath.Join(outDir, title+targetExt)
+			}
+
+			if len(existingFiles) > 0 {
+				if segments[0].KeyMethod == "NONE" && segments[0].ByteRange == nil {
+					var validSegments []*m3u8.MediaSegment
+					for _, s := range mediaPl.Segments {
+						if s != nil && strings.TrimSpace(s.URI) != "" {
+							validSegments = append(validSegments, s)
+						}
+					}
+					match, err := FindExistingMatch(ctx, client, existingFiles, chunklistURL, validSegments, vr.Referer, vr.Headers)
+					if ctx.Err() != nil {
+						return "", false, ctx.Err()
+					}
+					if err != nil {
+						log.Printf("Warning: could not verify existing files (%v); proceeding with new file %s", err, outputFile)
+					} else if match != "" {
+						if !opts.Quiet {
+							fmt.Fprintf(os.Stderr, "Already downloaded: %s\n", match)
+						}
+						return match, true, nil
+					}
+				} else {
+					if !opts.Quiet {
+						fmt.Fprintf(os.Stderr, "Already downloaded: %s\n", existingFiles[0])
+					}
+					return existingFiles[0], true, nil
+				}
 			}
 		}
-		match, err := FindExistingMatch(ctx, client, existingFiles, chunklistURL, validSegments, vr.Referer, vr.Headers)
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		if err != nil {
-			log.Printf("Warning: could not verify existing files (%v); proceeding with new file %s", err, outputFile)
-		} else if match != "" {
-			if !opts.Quiet {
-				fmt.Fprintf(os.Stderr, "Already downloaded: %s\n", match)
-			}
-			return match, nil
-		}
 	}
 
-	return downloadHLSTrack(ctx, client, vr, chunklistURL, segments, isFMP4, false, outputFile, ed, extraArgs, selectedRes, opts)
+	out, err := downloadHLSTrack(ctx, client, vr, chunklistURL, segments, isFMP4, false, outputFile, ed, extraArgs, selectedRes, opts)
+	return out, false, err
 }
 
 func fetchHLSKey(ctx context.Context, client *http.Client, baseURL *url.URL, keyURI string, referer string, headers map[string]string) ([]byte, error) {
@@ -986,29 +1045,29 @@ func isDirectVideoURL(u *url.URL) bool {
 	return common.IsDirectMediaURL(u)
 }
 
-func downloadDirectVideo(ctx context.Context, client *http.Client, vr *extractor.VideoResult, targetURL *url.URL, opts common.DownloadOptions) (string, error) {
+func downloadDirectVideo(ctx context.Context, client *http.Client, vr *extractor.VideoResult, targetURL *url.URL, opts common.DownloadOptions) (string, bool, error) {
 	limiter := common.NewRateLimiter(opts.RateLimit)
 	if opts.ToStdout {
 		req, err := http.NewRequestWithContext(ctx, "GET", targetURL.String(), nil)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		applyMediaHeaders(req, vr.Referer, vr.Headers)
 
 		resp, err := client.Do(req)
 		if err != nil {
-			return "", fmt.Errorf("failed to stream direct video: %w", err)
+			return "", false, fmt.Errorf("failed to stream direct video: %w", err)
 		}
 		defer resp.Body.Close()
 
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-			return "", fmt.Errorf("unexpected status %d while streaming to stdout", resp.StatusCode)
+			return "", false, fmt.Errorf("unexpected status %d while streaming to stdout", resp.StatusCode)
 		}
 		reader := common.NewRateLimitedReader(ctx, resp.Body, limiter)
 		if _, err := io.Copy(os.Stdout, reader); err != nil {
-			return "", fmt.Errorf("failed piping direct video to stdout: %w", err)
+			return "", false, fmt.Errorf("failed piping direct video to stdout: %w", err)
 		}
-		return "-", nil
+		return "-", false, nil
 	}
 
 	outDir := opts.OutputDir
@@ -1044,18 +1103,44 @@ func downloadDirectVideo(ctx context.Context, client *http.Client, vr *extractor
 		}
 	}
 
-	if stat, err := os.Stat(outputFile); err == nil && stat.Size() > 0 {
-		if totalSize > 0 && stat.Size() == totalSize {
-			if !opts.Quiet {
-				fmt.Fprintf(os.Stderr, "File already downloaded: %s\n", outputFile)
+	if !opts.ForceOverwrites {
+		finalExt := resolvedFinalExt(ext, opts)
+		if finalExt != ext {
+			if existing := existingOutputFile(outDir, title, ext, opts); existing != "" {
+				if !opts.Quiet {
+					fmt.Fprintf(os.Stderr, "Already downloaded: %s\n", existing)
+				}
+				return existing, true, nil
 			}
-			return outputFile, nil
-		}
-		if totalSize <= 0 {
-			if !opts.Quiet {
-				fmt.Fprintf(os.Stderr, "File already exists: %s\n", outputFile)
+		} else {
+			candTitle := title
+			for counter := 1; ; counter++ {
+				candidate := filepath.Join(outDir, candTitle+ext)
+				stat, err := os.Stat(candidate)
+				if os.IsNotExist(err) {
+					outputFile = candidate
+					title = candTitle
+					break
+				}
+				if err != nil {
+					return "", false, fmt.Errorf("failed to inspect output path %s: %w", candidate, err)
+				}
+				if !stat.IsDir() && stat.Size() > 0 {
+					if totalSize > 0 && stat.Size() == totalSize {
+						if !opts.Quiet {
+							fmt.Fprintf(os.Stderr, "Already downloaded: %s\n", candidate)
+						}
+						return candidate, true, nil
+					}
+					if totalSize <= 0 {
+						if !opts.Quiet {
+							fmt.Fprintf(os.Stderr, "Already downloaded: %s\n", candidate)
+						}
+						return candidate, true, nil
+					}
+				}
+				candTitle = fmt.Sprintf("%s_%d", vr.Title, counter)
 			}
-			return outputFile, nil
 		}
 	}
 
@@ -1063,17 +1148,18 @@ func downloadDirectVideo(ctx context.Context, client *http.Client, vr *extractor
 	if workerCount > 1 && resumable && totalSize >= 2<<20 {
 		out, err := downloadDirectSegmented(ctx, client, vr, targetURL, outputFile, totalSize, workerCount, limiter, opts)
 		if err == nil {
-			return out, nil
+			return out, false, nil
 		}
 		if !errors.Is(err, errRangeUnsupported) {
-			return "", err
+			return "", false, err
 		}
 		if !opts.Quiet {
 			fmt.Fprintf(os.Stderr, "Server ignored Range requests; falling back to single-stream download.\n")
 		}
 	}
 
-	return downloadDirectSingle(ctx, client, vr, targetURL, outputFile, totalSize, urlHasDirectExt, title, opts, limiter)
+	out, err := downloadDirectSingle(ctx, client, vr, targetURL, outputFile, totalSize, urlHasDirectExt, title, opts, limiter)
+	return out, false, err
 }
 
 func downloadDirectSegmented(
