@@ -191,6 +191,7 @@ jobs:
                 if gh release upload "nightly" --repo "$GITHUB_REPOSITORY" --clobber dist/* \
                   && gh release edit "nightly" \
                     --repo "$GITHUB_REPOSITORY" \
+                    --target "$GITHUB_SHA" \
                     --title "$title" \
                     --notes-file "$notes_file" \
                     --prerelease \
