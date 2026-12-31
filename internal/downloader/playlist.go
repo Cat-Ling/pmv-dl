@@ -14,9 +14,19 @@ import (
 )
 
 func DownloadPlaylist(ctx context.Context, client *http.Client, pr *extractor.PlaylistResult, opts common.DownloadOptions) error {
-	playlistDir := filepath.Join(opts.OutputDir, common.SanitizeFilename(pr.Title))
-	if err := os.MkdirAll(playlistDir, 0755); err != nil {
-		return fmt.Errorf("failed to create playlist directory %s: %w", playlistDir, err)
+	if pr == nil {
+		return fmt.Errorf("playlist result is nil")
+	}
+
+	toStdout := opts.ToStdout || opts.OutputDir == "-"
+	opts.ToStdout = toStdout
+
+	var playlistDir string
+	if !toStdout {
+		playlistDir = filepath.Join(opts.OutputDir, common.SanitizeFilename(pr.Title))
+		if err := os.MkdirAll(playlistDir, 0755); err != nil {
+			return fmt.Errorf("failed to create playlist directory %s: %w", playlistDir, err)
+		}
 	}
 
 	totalEntries := len(pr.Entries)
@@ -33,7 +43,6 @@ func DownloadPlaylist(ctx context.Context, client *http.Client, pr *extractor.Pl
 		}
 		entry := pr.Entries[i-1]
 
-		// Filter images or videos
 		if opts.NoImages && entry.Type == extractor.ResultTypeImage {
 			continue
 		}
@@ -45,75 +54,104 @@ func DownloadPlaylist(ctx context.Context, client *http.Client, pr *extractor.Pl
 	}
 
 	if len(filteredEntries) == 0 {
-		fmt.Printf("No items selected in playlist/gallery %q with the current filters.\n", pr.Title)
+		fmt.Fprintf(os.Stderr, "No items selected in playlist/gallery %q with the current filters.\n", pr.Title)
 		return nil
 	}
 
-	fmt.Printf("\nDownloading playlist/gallery: %s (%d of %d items selected)\n", pr.Title, len(filteredEntries), totalEntries)
-	fmt.Printf("Saving into: %s\n\n", playlistDir)
+	if !opts.Quiet {
+		fmt.Fprintf(os.Stderr, "\nDownloading playlist/gallery: %s (%d of %d items selected)\n", pr.Title, len(filteredEntries), totalEntries)
+		if !toStdout {
+			fmt.Fprintf(os.Stderr, "Saving into: %s\n\n", playlistDir)
+		}
+	}
+
+	succeeded := 0
+	failed := 0
 
 	for idx, entry := range filteredEntries {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 
-		fmt.Printf("[%d/%d] Processing %s: %s\n", idx+1, len(filteredEntries), entry.Type, entry.Title)
+		if !opts.Quiet {
+			fmt.Fprintf(os.Stderr, "[%d/%d] Processing %s: %s\n", idx+1, len(filteredEntries), entry.Type, entry.Title)
+		}
 
 		switch entry.Type {
 		case extractor.ResultTypeVideo:
 			var vr *extractor.VideoResult
 			if entry.StreamURL != "" {
 				vr = &extractor.VideoResult{
-					Title:     entry.Title,
-					PageURL:   entry.URL,
-					StreamURL: entry.StreamURL,
-					Referer:   entry.URL,
+					Title:        entry.Title,
+					PageURL:      entry.URL,
+					StreamURL:    entry.StreamURL,
+					Referer:      entry.URL,
+					ThumbnailURL: entry.ThumbnailURL,
 				}
 			} else {
 				entryURL, err := common.ValidateRemoteURL(entry.URL)
 				if err != nil {
 					log.Printf("Warning: skipping invalid item URL %s: %v", entry.URL, err)
+					failed++
 					continue
 				}
 				extr := extractor.Find(entryURL)
 				if extr == nil {
 					log.Printf("Warning: no extractor found for %s", entry.URL)
+					failed++
 					continue
 				}
-				// Force NoPlaylist so it extracts the single video
 				singleOpts := opts
 				singleOpts.NoPlaylist = true
 				res, err := extr.Extract(ctx, client, entryURL, singleOpts)
 				if err != nil {
 					log.Printf("Warning: failed to extract item %s: %v", entry.URL, err)
+					failed++
 					continue
 				}
 				if res.Type != extractor.ResultTypeVideo || res.Video == nil {
 					log.Printf("Warning: expected video result for %s", entry.URL)
+					failed++
 					continue
 				}
 				vr = res.Video
+				if vr.ThumbnailURL == "" {
+					vr.ThumbnailURL = entry.ThumbnailURL
+				}
 			}
 
 			itemOpts := opts
-			itemOpts.OutputDir = playlistDir
+			if !toStdout {
+				itemOpts.OutputDir = playlistDir
+			}
 			filePath, err := DownloadVideo(ctx, client, vr, itemOpts)
 			if err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
 				log.Printf("Warning: failed to download video %s: %v", entry.Title, err)
-			} else if filePath != "" && filePath != "-" && !itemOpts.ToStdout {
-				if ppErr := postprocessor.RunPipeline(ctx, &postprocessor.MediaInfo{
-					FilePath: filePath,
-					Title:    vr.Title,
-					Referer:  vr.Referer,
-				}, itemOpts); ppErr != nil {
-					log.Printf("Warning: postprocessing failed for %s: %v", entry.Title, ppErr)
+				failed++
+			} else {
+				succeeded++
+				if filePath != "" && filePath != "-" && !itemOpts.ToStdout {
+					if ppErr := postprocessor.RunPipeline(ctx, &postprocessor.MediaInfo{
+						FilePath:     filePath,
+						Title:        vr.Title,
+						ThumbnailURL: vr.ThumbnailURL,
+						Referer:      vr.Referer,
+						HTTPClient:   client,
+					}, itemOpts); ppErr != nil {
+						log.Printf("Warning: postprocessing failed for %s: %v", entry.Title, ppErr)
+					}
 				}
 			}
 
 		case extractor.ResultTypeImage:
+			if toStdout {
+				log.Printf("Warning: skipping image %s while streaming to stdout", entry.Title)
+				continue
+			}
+
 			var ir *extractor.ImageResult
 			if len(entry.ImageURLs) > 0 {
 				ir = &extractor.ImageResult{
@@ -126,39 +164,60 @@ func DownloadPlaylist(ctx context.Context, client *http.Client, pr *extractor.Pl
 				entryURL, err := common.ValidateRemoteURL(entry.URL)
 				if err != nil {
 					log.Printf("Warning: skipping invalid image URL %s: %v", entry.URL, err)
+					failed++
 					continue
 				}
 				extr := extractor.Find(entryURL)
 				if extr == nil {
 					log.Printf("Warning: no extractor found for %s", entry.URL)
+					failed++
 					continue
 				}
-				res, err := extr.Extract(ctx, client, entryURL, opts)
+				singleOpts := opts
+				singleOpts.NoPlaylist = true
+				res, err := extr.Extract(ctx, client, entryURL, singleOpts)
 				if err != nil {
 					log.Printf("Warning: failed to extract image item %s: %v", entry.URL, err)
+					failed++
 					continue
 				}
 				if res.Type != extractor.ResultTypeImage || res.Image == nil {
 					log.Printf("Warning: expected image result for %s", entry.URL)
+					failed++
 					continue
 				}
 				ir = res.Image
 			}
 
-			if err := DownloadImage(ctx, client, ir, playlistDir); err != nil {
+			imgOpts := opts
+			imgOpts.OutputDir = playlistDir
+			if err := DownloadImage(ctx, client, ir, imgOpts); err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
 				log.Printf("Warning: failed to download image %s: %v", entry.Title, err)
+				failed++
+			} else {
+				succeeded++
 			}
 
 		default:
 			log.Printf("Warning: unsupported playlist entry type %s for %s", entry.Type, entry.Title)
+			failed++
 		}
 
-		fmt.Println()
+		fmt.Fprintln(os.Stderr)
 	}
 
-	fmt.Printf("Finished downloading playlist/gallery: %s\n", pr.Title)
+	if succeeded == 0 && failed > 0 {
+		return fmt.Errorf("all %d selected playlist/gallery items failed to download", failed)
+	}
+	if succeeded > 0 && failed > 0 {
+		return fmt.Errorf("%w: %d succeeded, %d failed in %q", common.ErrPartialSuccess, succeeded, failed, pr.Title)
+	}
+
+	if !opts.Quiet {
+		fmt.Fprintf(os.Stderr, "Finished downloading playlist/gallery: %s (%d succeeded, %d failed)\n", pr.Title, succeeded, failed)
+	}
 	return nil
 }

@@ -153,10 +153,11 @@ func (g *GigSexExtractor) extractVideo(ctx context.Context, client *http.Client,
 	return &Result{
 		Type: ResultTypeVideo,
 		Video: &VideoResult{
-			Title:     common.SanitizeFilename(videoTitle),
-			PageURL:   pageURL,
-			StreamURL: streamURL,
-			Referer:   pageURL,
+			Title:        common.SanitizeFilename(videoTitle),
+			PageURL:      pageURL,
+			StreamURL:    streamURL,
+			ThumbnailURL: extractThumbnailFromHTML(bodyStr, targetURL),
+			Referer:      pageURL,
 		},
 	}, nil
 }

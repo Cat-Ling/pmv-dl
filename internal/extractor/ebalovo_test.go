@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"testing"
 	"time"
 
@@ -154,6 +155,9 @@ func TestEbalovoMockListing(t *testing.T) {
 }
 
 func TestEbalovoLiveVideo(t *testing.T) {
+	if os.Getenv("PMVDL_LIVE_TESTS") != "1" {
+		t.Skip("skipping live network test; set PMVDL_LIVE_TESTS=1 to run")
+	}
 	client, err := common.NewHTTPClient()
 	if err != nil {
 		t.Fatalf("failed to create client: %v", err)
@@ -187,6 +191,9 @@ func TestEbalovoLiveVideo(t *testing.T) {
 }
 
 func TestEbalovoLiveEmbed(t *testing.T) {
+	if os.Getenv("PMVDL_LIVE_TESTS") != "1" {
+		t.Skip("skipping live network test; set PMVDL_LIVE_TESTS=1 to run")
+	}
 	client, err := common.NewHTTPClient()
 	if err != nil {
 		t.Fatalf("failed to create client: %v", err)

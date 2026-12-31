@@ -15,22 +15,22 @@ import (
 )
 
 var (
-	reRuvideosVideoPath  = regexp.MustCompile(`^/videos/([0-9]+)/?$`)
-	reRuvideosEmbedPath  = regexp.MustCompile(`^/embed/([0-9]+)/?$`)
-	reRuvideosProp       = regexp.MustCompile(`(?i)["']?([a-zA-Z0-9_]+)["']?\s*:\s*['"]([^'"]*)['"]`)
-	reRuvideosScript     = regexp.MustCompile(`(?is)<script[^>]*>(.*?)</script>`)
-	reRuvideosSource     = regexp.MustCompile(`(?is)<source[^>]+src=["']([^"']+)["'][^>]*>`)
-	reRuvideosLabel      = regexp.MustCompile(`(?is)label=["']([^"']+)["']`)
-	reRuvideosH1         = regexp.MustCompile(`(?is)<h1[^>]*>(.*?)</h1>`)
-	reRuvideosTitleTag   = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
-	reRuvideosOGTitle    = regexp.MustCompile(`(?is)<meta[^>]+property=["']og:title["'][^>]+content=["'](.*?)["']\s*(?:/?>|[a-zA-Z_-]+=)`)
-	reRuvideosMetaDesc   = regexp.MustCompile(`(?is)<meta[^>]+name=["']description["'][^>]+content=["'](.*?)["']\s*(?:/?>|[a-zA-Z_-]+=)`)
-	reRuvideosVideoCard  = regexp.MustCompile(`(?is)<a[^>]+href=["']((?:https?://[^"'\s>]+)?/videos/([0-9]+)/?)["'][^>]*title=["']([^"']+)["']`)
-	reRuvideosVideoLink  = regexp.MustCompile(`(?is)href=["']((?:https?://(?:www\.)?ruvideos\.net)?/videos/([0-9]+)/?)["']`)
-	reRuvideosItemTitle  = regexp.MustCompile(`(?is)<strong[^>]*class=["'][^"']*title[^"']*["'][^>]*>(.*?)</strong>`)
-	reRuvideosHTMLTags   = regexp.MustCompile(`<[^>]*>`)
-	reRuvideosTitleSfx   = regexp.MustCompile(`(?i)\s*(?:[/|~-]\s*)?(?:Ruvideos(?:\.net)?|free\s+porn\s+video|Ruvideos\s+Hentai\s+Tube|Embed\s+плеер).*$`)
-	reRuvideosDigits     = regexp.MustCompile(`[0-9]{3,4}`)
+	reRuvideosVideoPath = regexp.MustCompile(`^/videos/([0-9]+)/?$`)
+	reRuvideosEmbedPath = regexp.MustCompile(`^/embed/([0-9]+)/?$`)
+	reRuvideosProp      = regexp.MustCompile(`(?i)["']?([a-zA-Z0-9_]+)["']?\s*:\s*['"]([^'"]*)['"]`)
+	reRuvideosScript    = regexp.MustCompile(`(?is)<script[^>]*>(.*?)</script>`)
+	reRuvideosSource    = regexp.MustCompile(`(?is)<source[^>]+src=["']([^"']+)["'][^>]*>`)
+	reRuvideosLabel     = regexp.MustCompile(`(?is)label=["']([^"']+)["']`)
+	reRuvideosH1        = regexp.MustCompile(`(?is)<h1[^>]*>(.*?)</h1>`)
+	reRuvideosTitleTag  = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	reRuvideosOGTitle   = regexp.MustCompile(`(?is)<meta[^>]+property=["']og:title["'][^>]+content=["'](.*?)["']\s*(?:/?>|[a-zA-Z_-]+=)`)
+	reRuvideosMetaDesc  = regexp.MustCompile(`(?is)<meta[^>]+name=["']description["'][^>]+content=["'](.*?)["']\s*(?:/?>|[a-zA-Z_-]+=)`)
+	reRuvideosVideoCard = regexp.MustCompile(`(?is)<a[^>]+href=["']((?:https?://[^"'\s>]+)?/videos/([0-9]+)/?)["'][^>]*title=["']([^"']+)["']`)
+	reRuvideosVideoLink = regexp.MustCompile(`(?is)href=["']((?:https?://(?:www\.)?ruvideos\.net)?/videos/([0-9]+)/?)["']`)
+	reRuvideosItemTitle = regexp.MustCompile(`(?is)<strong[^>]*class=["'][^"']*title[^"']*["'][^>]*>(.*?)</strong>`)
+	reRuvideosHTMLTags  = regexp.MustCompile(`<[^>]*>`)
+	reRuvideosTitleSfx  = regexp.MustCompile(`(?i)\s*(?:[/|~-]\s*)?(?:Ruvideos(?:\.net)?|free\s+porn\s+video|Ruvideos\s+Hentai\s+Tube|Embed\s+плеер).*$`)
+	reRuvideosDigits    = regexp.MustCompile(`[0-9]{3,4}`)
 )
 
 type ruvideosCandidate struct {
@@ -145,10 +145,11 @@ func (r *RuvideosExtractor) extractVideo(ctx context.Context, client *http.Clien
 	return &Result{
 		Type: ResultTypeVideo,
 		Video: &VideoResult{
-			Title:     title,
-			PageURL:   targetURL.String(),
-			StreamURL: streamURL,
-			Referer:   targetURL.String(),
+			Title:        title,
+			PageURL:      targetURL.String(),
+			StreamURL:    streamURL,
+			ThumbnailURL: extractThumbnailFromHTML(bodyStr, targetURL),
+			Referer:      targetURL.String(),
 		},
 	}, nil
 }

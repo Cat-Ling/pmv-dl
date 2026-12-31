@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -12,15 +13,18 @@ import (
 )
 
 func TestYandexLivePreviews(t *testing.T) {
+	if os.Getenv("PMVDL_LIVE_TESTS") != "1" {
+		t.Skip("skipping live network test; set PMVDL_LIVE_TESTS=1 to run")
+	}
 	client := &http.Client{Timeout: 20 * time.Second}
 	y := &YandexExtractor{}
 	opts := common.DownloadOptions{Quality: "best"}
 
 	tests := []struct {
-		name        string
-		rawURL      string
-		wantTitle   string
-		wantStream  string
+		name       string
+		rawURL     string
+		wantTitle  string
+		wantStream string
 	}{
 		{
 			name:       "Yandex Turkey Subdomain Preview (NoodleMagazine / nmcorp embed)",

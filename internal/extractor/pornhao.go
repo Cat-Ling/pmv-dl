@@ -15,18 +15,18 @@ import (
 )
 
 var (
-	rePornHaoVideoPath   = regexp.MustCompile(`^/video/([a-zA-Z0-9_.-]+)/?$`)
-	rePornHaoFileSpec    = regexp.MustCompile(`(?i)file\s*:\s*['"]([^'"]+)['"]`)
-	rePornHaoBracket     = regexp.MustCompile(`\[([0-9a-zA-Z]+)\]\s*(https?://[^\s,]+)`)
-	rePornHaoSource      = regexp.MustCompile(`(?is)<source[^>]+src=["']([^"']+)["']`)
-	rePornHaoH1          = regexp.MustCompile(`(?is)<h1[^>]*>(.*?)</h1>`)
-	rePornHaoTitleTag    = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
-	rePornHaoOGTitle     = regexp.MustCompile(`(?is)<meta[^>]+property=["']og:title["'][^>]+content=["'](.*?)["']\s*(?:/?>|[a-zA-Z_-]+=)`)
-	rePornHaoVideoCard   = regexp.MustCompile(`(?is)<a[^>]+href=["']((?:https?://[^"'\s>]+)?/video/[^"'\s>]+)["'][^>]*title=["']([^"']+)["']`)
-	rePornHaoVideoLink   = regexp.MustCompile(`(?is)href=["']((?:https?://(?:www\.)?pornhao\.com)?/video/[^"'\s>]+)["']`)
-	rePornHaoHTMLTags    = regexp.MustCompile(`<[^>]*>`)
-	rePornHaoTitleSfx    = regexp.MustCompile(`(?i)\s*(?:[-—|:]\s*)?(?:PornHao|Порно\s*Зак|ПорноЗак|Porn\s*videos).*$`)
-	rePornHaoDigits      = regexp.MustCompile(`[0-9]{3,4}`)
+	rePornHaoVideoPath = regexp.MustCompile(`^/video/([a-zA-Z0-9_.-]+)/?$`)
+	rePornHaoFileSpec  = regexp.MustCompile(`(?i)file\s*:\s*['"]([^'"]+)['"]`)
+	rePornHaoBracket   = regexp.MustCompile(`\[([0-9a-zA-Z]+)\]\s*(https?://[^\s,]+)`)
+	rePornHaoSource    = regexp.MustCompile(`(?is)<source[^>]+src=["']([^"']+)["']`)
+	rePornHaoH1        = regexp.MustCompile(`(?is)<h1[^>]*>(.*?)</h1>`)
+	rePornHaoTitleTag  = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	rePornHaoOGTitle   = regexp.MustCompile(`(?is)<meta[^>]+property=["']og:title["'][^>]+content=["'](.*?)["']\s*(?:/?>|[a-zA-Z_-]+=)`)
+	rePornHaoVideoCard = regexp.MustCompile(`(?is)<a[^>]+href=["']((?:https?://[^"'\s>]+)?/video/[^"'\s>]+)["'][^>]*title=["']([^"']+)["']`)
+	rePornHaoVideoLink = regexp.MustCompile(`(?is)href=["']((?:https?://(?:www\.)?pornhao\.com)?/video/[^"'\s>]+)["']`)
+	rePornHaoHTMLTags  = regexp.MustCompile(`<[^>]*>`)
+	rePornHaoTitleSfx  = regexp.MustCompile(`(?i)\s*(?:[-—|:]\s*)?(?:PornHao|Порно\s*Зак|ПорноЗак|Porn\s*videos).*$`)
+	rePornHaoDigits    = regexp.MustCompile(`[0-9]{3,4}`)
 )
 
 type pornHaoCandidate struct {
@@ -100,10 +100,11 @@ func (p *PornHaoExtractor) extractVideo(targetURL *url.URL, bodyStr string, opts
 	return &Result{
 		Type: ResultTypeVideo,
 		Video: &VideoResult{
-			Title:     title,
-			PageURL:   targetURL.String(),
-			StreamURL: streamURL,
-			Referer:   targetURL.String(),
+			Title:        title,
+			PageURL:      targetURL.String(),
+			StreamURL:    streamURL,
+			ThumbnailURL: extractThumbnailFromHTML(bodyStr, targetURL),
+			Referer:      targetURL.String(),
 		},
 	}, nil
 }
@@ -125,7 +126,7 @@ func (p *PornHaoExtractor) collectCandidates(bodyStr string) []pornHaoCandidate 
 		}
 
 		if len(candidates) == 0 {
-			for _, part := range strings.Split(fileSpec, ",") {
+			for part := range strings.SplitSeq(fileSpec, ",") {
 				part = strings.TrimSpace(part)
 				if strings.HasPrefix(part, "http://") || strings.HasPrefix(part, "https://") {
 					h := p.parseHeight("", part)

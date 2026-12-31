@@ -34,13 +34,115 @@ func (pr *progressReader) Read(p []byte) (n int, err error) {
 	return
 }
 
+func isValidDownloaderName(ed string) bool {
+	switch ed {
+	case "", "native", "ffmpeg", "aria2c", "curl", "wget":
+		return true
+	default:
+		return false
+	}
+}
+
+func externalArgsFor(argsMap map[string][]string, ed string) (inputArgs, extraArgs []string) {
+	if ed == "ffmpeg" {
+		inputArgs = argsMap["ffmpeg_i"]
+		if len(argsMap["ffmpeg_o"]) > 0 {
+			extraArgs = append(extraArgs, argsMap["ffmpeg_o"]...)
+		}
+		if len(argsMap["ffmpeg"]) > 0 {
+			extraArgs = append(extraArgs, argsMap["ffmpeg"]...)
+		}
+		if len(extraArgs) == 0 && len(inputArgs) == 0 {
+			extraArgs = argsMap["default"]
+		}
+		return inputArgs, extraArgs
+	}
+	extraArgs = argsMap[ed]
+	if len(extraArgs) == 0 {
+		extraArgs = argsMap["default"]
+	}
+	return nil, extraArgs
+}
+
+func buildExternalVR(client *http.Client, vr *extractor.VideoResult, targetURL *url.URL) extractor.VideoResult {
+	extVR := *vr
+	extVR.Headers = common.ExportRequestHeaders(client, targetURL, vr.Referer, vr.Headers)
+	// Referer is already merged into Headers (respecting overrides), avoid duplicate -e/--header flags.
+	extVR.Referer = ""
+	return extVR
+}
+
+func dispatchDirectDownload(ctx context.Context, client *http.Client, vr *extractor.VideoResult, targetURL *url.URL, opts common.DownloadOptions) (string, error) {
+	ed := SelectDownloader("http", opts.Downloader)
+	if ed == "" {
+		ed = "native"
+	}
+	if !isValidDownloaderName(ed) {
+		return "", fmt.Errorf("unsupported downloader %q; supported: native, ffmpeg, aria2c, curl, wget", ed)
+	}
+	if ed == "native" {
+		return downloadDirectVideo(ctx, client, vr, targetURL, opts)
+	}
+
+	argsMap := ParseDownloaderArgs(opts.DownloaderArgs...)
+	inputArgs, extraArgs := externalArgsFor(argsMap, ed)
+
+	rawExt := common.DetermineExt(targetURL.Path, "mp4")
+	if common.IsManifestExtension(rawExt) {
+		rawExt = "mp4"
+	}
+	targetExt := common.SanitizeExtension(rawExt, "mp4")
+	outputFile := filepath.Join(opts.OutputDir, vr.Title+targetExt)
+
+	extVR := buildExternalVR(client, vr, targetURL)
+
+	switch ed {
+	case "ffmpeg":
+		if err := RunFFmpegDownloader(ctx, &extVR, targetURL.String(), outputFile, opts.ToStdout, inputArgs, extraArgs, opts.FFmpegLocation); err != nil {
+			return "", err
+		}
+		if opts.ToStdout {
+			return "-", nil
+		}
+		return outputFile, nil
+	case "aria2c":
+		if opts.ToStdout {
+			return "", fmt.Errorf("aria2c does not support streaming to stdout; use --downloader native, ffmpeg, curl, or wget")
+		}
+		if err := RunAria2cDownloader(ctx, &extVR, targetURL.String(), outputFile, extraArgs, opts.RateLimit, false); err != nil {
+			return "", err
+		}
+		return outputFile, nil
+	case "curl":
+		if err := RunCurlDownloader(ctx, &extVR, targetURL.String(), outputFile, opts.ToStdout, extraArgs, opts.RateLimit, opts.Quiet); err != nil {
+			return "", err
+		}
+		if opts.ToStdout {
+			return "-", nil
+		}
+		return outputFile, nil
+	case "wget":
+		if err := RunWgetDownloader(ctx, &extVR, targetURL.String(), outputFile, opts.ToStdout, extraArgs, opts.RateLimit, opts.Quiet); err != nil {
+			return "", err
+		}
+		if opts.ToStdout {
+			return "-", nil
+		}
+		return outputFile, nil
+	default:
+		return "", fmt.Errorf("unsupported downloader %q; supported: native, ffmpeg, aria2c, curl, wget", ed)
+	}
+}
+
 func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.VideoResult, opts common.DownloadOptions) (string, error) {
+	if vr == nil {
+		return "", fmt.Errorf("video result is nil")
+	}
+
 	outDir := opts.OutputDir
 	quality := opts.Quality
 	threads := opts.Threads
-	if vr != nil {
-		vr.Title = common.SanitizeFilename(vr.Title)
-	}
+	vr.Title = common.SanitizeFilename(vr.Title)
 
 	if opts.ToStdout || outDir == "-" {
 		opts.ToStdout = true
@@ -57,118 +159,58 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 		workerCount = common.MaxThreads
 	}
 
-	m3u8URL, err := common.ValidateRemoteURL(vr.StreamURL)
+	streamURL, err := common.ValidateRemoteURL(vr.StreamURL)
 	if err != nil {
 		return "", fmt.Errorf("invalid stream URL %q: %w", vr.StreamURL, err)
 	}
 
-	// External downloader dispatch
-	streamProto := "http"
-	if strings.Contains(strings.ToLower(m3u8URL.Path), ".m3u8") {
-		streamProto = "m3u8"
+	if isDirectVideoURL(streamURL) {
+		return dispatchDirectDownload(ctx, client, vr, streamURL, opts)
 	}
 
-	ed := SelectDownloader(streamProto, opts.Downloader)
-	if ed != "native" && ed != "" {
-		argsMap := ParseDownloaderArgs(opts.DownloaderArgs)
-		extraArgs := argsMap[ed]
-		if len(extraArgs) == 0 {
-			extraArgs = argsMap["default"]
-		}
-
-		rawExt := common.DetermineExt(m3u8URL.Path, "mp4")
-		if common.IsManifestExtension(rawExt) {
-			rawExt = "mp4"
-		}
-		targetExt := common.SanitizeExtension(rawExt, "mp4")
-		outputFile := filepath.Join(outDir, vr.Title+targetExt)
-
-		extVR := *vr
-		if client != nil && client.Jar != nil {
-			if cookieHdr := common.CookieHeaderForURL(client.Jar, m3u8URL); cookieHdr != "" {
-				hdrCopy := make(map[string]string, len(vr.Headers)+1)
-				for k, v := range vr.Headers {
-					hdrCopy[k] = v
-				}
-				hdrCopy["Cookie"] = cookieHdr
-				extVR.Headers = hdrCopy
-			}
-		}
-
-		switch ed {
-		case "ffmpeg":
-			err := RunFFmpegDownloader(ctx, &extVR, vr.StreamURL, outputFile, opts.ToStdout, extraArgs, opts.FFmpegLocation)
-			if err != nil {
-				return "", err
-			}
-			if opts.ToStdout {
-				return "-", nil
-			}
-			return outputFile, nil
-
-		case "aria2c":
-			if opts.ToStdout {
-				return "", fmt.Errorf("aria2c does not support streaming to stdout; use --downloader ffmpeg or native")
-			}
-			err := RunAria2cDownloader(ctx, &extVR, vr.StreamURL, outputFile, extraArgs)
-			if err != nil {
-				return "", err
-			}
-			return outputFile, nil
-
-		case "curl":
-			err := RunCurlDownloader(ctx, &extVR, vr.StreamURL, outputFile, opts.ToStdout, extraArgs)
-			if err != nil {
-				return "", err
-			}
-			if opts.ToStdout {
-				return "-", nil
-			}
-			return outputFile, nil
-
-		case "wget":
-			err := RunWgetDownloader(ctx, &extVR, vr.StreamURL, outputFile, opts.ToStdout, extraArgs)
-			if err != nil {
-				return "", err
-			}
-			if opts.ToStdout {
-				return "-", nil
-			}
-			return outputFile, nil
-
-		default:
-			return "", fmt.Errorf("unsupported downloader %q; supported: native, ffmpeg, aria2c, curl, wget", ed)
-		}
-	}
-
-	if isDirectVideoURL(m3u8URL) {
-		return downloadDirectVideo(ctx, client, vr, m3u8URL, opts)
-	}
-
-	m3u8Bytes, finalM3u8URL, err := common.FetchBytesWithRetry(ctx, client, m3u8URL.String(), vr.Referer, common.MaxPlaylistBytes, common.DefaultTimeout)
+	m3u8Bytes, finalM3u8URL, err := common.FetchBytesWithHeadersRetry(ctx, client, streamURL.String(), vr.Referer, vr.Headers, common.MaxPlaylistBytes, common.DefaultTimeout)
 	if err != nil {
-		return downloadDirectVideo(ctx, client, vr, m3u8URL, opts)
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if common.IsManifestExtension(common.DetermineExt(streamURL.Path, "")) {
+			return "", fmt.Errorf("failed to fetch HLS playlist %s: %w", streamURL.String(), err)
+		}
+		return dispatchDirectDownload(ctx, client, vr, streamURL, opts)
 	}
 	if finalM3u8URL != nil {
-		m3u8URL = finalM3u8URL
+		streamURL = finalM3u8URL
 	}
 
-	if isDirectVideoURL(m3u8URL) {
-		return downloadDirectVideo(ctx, client, vr, m3u8URL, opts)
+	if isDirectVideoURL(streamURL) {
+		return dispatchDirectDownload(ctx, client, vr, streamURL, opts)
 	}
 
 	playlist, listType, err := DecodeHLSPlaylist(m3u8Bytes)
 	if err != nil {
-		return downloadDirectVideo(ctx, client, vr, m3u8URL, opts)
+		return dispatchDirectDownload(ctx, client, vr, streamURL, opts)
 	}
 
+	ed := SelectDownloader("m3u8", opts.Downloader)
+	if ed == "" {
+		ed = "native"
+	}
+	if !isValidDownloaderName(ed) {
+		return "", fmt.Errorf("unsupported downloader %q; supported: native, ffmpeg, aria2c, curl, wget", ed)
+	}
+
+	argsMap := ParseDownloaderArgs(opts.DownloaderArgs...)
+	inputArgs, extraArgs := externalArgsFor(argsMap, ed)
+
+	var masterPl *m3u8.MasterPlaylist
 	var mediaPl *m3u8.MediaPlaylist
 	var chunklistURL *url.URL
+	var hasSeparateAudio bool
 	selectedRes := "default"
 
 	switch listType {
 	case m3u8.MASTER:
-		masterPl := playlist.(*m3u8.MasterPlaylist)
+		masterPl = playlist.(*m3u8.MasterPlaylist)
 		bestVariant := SelectVariant(masterPl.Variants, quality)
 		if bestVariant == nil {
 			return "", fmt.Errorf("no valid stream variants found in master playlist")
@@ -179,17 +221,48 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 
 		for _, alt := range bestVariant.Alternatives {
 			if alt != nil && strings.EqualFold(alt.Type, "AUDIO") && strings.TrimSpace(alt.URI) != "" {
-				log.Printf("Warning: selected variant references a separate audio rendition (%s); output .ts may not include audio", alt.URI)
+				hasSeparateAudio = true
+				if ed != "ffmpeg" {
+					log.Printf("Warning: selected variant references a separate audio rendition (%s); output .ts may not include audio (use --downloader ffmpeg to mux audio)", alt.URI)
+				}
 				break
 			}
 		}
 
-		chunklistURL, err = common.ResolveURL(m3u8URL, bestVariant.URI)
+		chunklistURL, err = common.ResolveURL(streamURL, bestVariant.URI)
 		if err != nil {
 			return "", fmt.Errorf("failed to resolve chunklist URL: %w", err)
 		}
 
-		chunkBytes, finalChunkURL, err := common.FetchBytesWithRetry(ctx, client, chunklistURL.String(), vr.Referer, common.MaxPlaylistBytes, common.DefaultTimeout)
+	case m3u8.MEDIA:
+		mediaPl = playlist.(*m3u8.MediaPlaylist)
+		chunklistURL = streamURL
+
+	default:
+		return "", fmt.Errorf("unsupported playlist type: %v", listType)
+	}
+
+	// ffmpeg handles HLS natively, including encrypted/fMP4/separate-audio streams.
+	if ed == "ffmpeg" {
+		ffmpegInputURL := chunklistURL
+		if masterPl != nil && hasSeparateAudio {
+			ffmpegInputURL = streamURL
+			fmt.Fprintf(os.Stderr, "Using master playlist for ffmpeg so separate audio rendition is muxed (selected target: %s)\n", selectedRes)
+		}
+		outputFile := filepath.Join(outDir, vr.Title+".mp4")
+		extVR := buildExternalVR(client, vr, ffmpegInputURL)
+		if err := RunFFmpegDownloader(ctx, &extVR, ffmpegInputURL.String(), outputFile, opts.ToStdout, inputArgs, extraArgs, opts.FFmpegLocation); err != nil {
+			return "", err
+		}
+		if opts.ToStdout {
+			return "-", nil
+		}
+		return outputFile, nil
+	}
+
+	// For native, curl, wget, and aria2c: resolve the media playlist and fetch each segment.
+	if mediaPl == nil {
+		chunkBytes, finalChunkURL, err := common.FetchBytesWithHeadersRetry(ctx, client, chunklistURL.String(), vr.Referer, vr.Headers, common.MaxPlaylistBytes, common.DefaultTimeout)
 		if err != nil {
 			return "", fmt.Errorf("failed to fetch chunklist: %w", err)
 		}
@@ -201,13 +274,6 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 		if err != nil {
 			return "", fmt.Errorf("failed to decode chunklist: %w", err)
 		}
-
-	case m3u8.MEDIA:
-		mediaPl = playlist.(*m3u8.MediaPlaylist)
-		chunklistURL = m3u8URL
-
-	default:
-		return "", fmt.Errorf("unsupported playlist type: %v", listType)
 	}
 
 	var validSegments []*m3u8.MediaSegment
@@ -224,8 +290,16 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 		return "", fmt.Errorf("unsupported HLS stream format: %w", err)
 	}
 
+	limiter := common.NewRateLimiter(opts.RateLimit)
+	useANSI := !opts.Quiet && common.AllowProgressANSI(os.Stderr)
+
 	if opts.ToStdout {
-		fmt.Fprintf(os.Stderr, "Streaming %d segments to stdout (Resolution: %s)...\n", len(validSegments), selectedRes)
+		if ed == "aria2c" {
+			return "", fmt.Errorf("aria2c does not support streaming to stdout; use --downloader native, ffmpeg, curl, or wget")
+		}
+		if !opts.Quiet {
+			fmt.Fprintf(os.Stderr, "Streaming %d segments to stdout (Resolution: %s, Downloader: %s)...\n", len(validSegments), selectedRes, ed)
+		}
 		for i, seg := range validSegments {
 			if ctx.Err() != nil {
 				return "", ctx.Err()
@@ -234,16 +308,32 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 			if err != nil {
 				return "", fmt.Errorf("failed to resolve segment %d URL: %w", i, err)
 			}
-			segBytes, _, err := common.FetchBytesWithRetry(ctx, client, segURL.String(), vr.Referer, common.MaxSegmentBytes, common.DefaultTimeout)
-			if err != nil {
-				return "", fmt.Errorf("failed to fetch segment %d: %w", i, err)
+			switch ed {
+			case "curl":
+				extVR := buildExternalVR(client, vr, segURL)
+				if err := RunCurlDownloader(ctx, &extVR, segURL.String(), "", true, extraArgs, opts.RateLimit, true); err != nil {
+					return "", fmt.Errorf("failed piping segment %d with curl: %w", i, err)
+				}
+			case "wget":
+				extVR := buildExternalVR(client, vr, segURL)
+				if err := RunWgetDownloader(ctx, &extVR, segURL.String(), "", true, extraArgs, opts.RateLimit, true); err != nil {
+					return "", fmt.Errorf("failed piping segment %d with wget: %w", i, err)
+				}
+			default:
+				if err := streamSegmentToStdout(ctx, client, segURL, vr.Referer, vr.Headers, limiter); err != nil {
+					return "", fmt.Errorf("failed piping segment %d to stdout: %w", i, err)
+				}
 			}
-			if _, err := os.Stdout.Write(segBytes); err != nil {
-				return "", fmt.Errorf("failed piping segment %d to stdout: %w", i, err)
+			if useANSI {
+				fmt.Fprintf(os.Stderr, "\r\033[KStreaming: [%d/%d] segments piped to stdout", i+1, len(validSegments))
 			}
-			fmt.Fprintf(os.Stderr, "\r\033[KStreaming: [%d/%d] segments piped to stdout", i+1, len(validSegments))
 		}
-		fmt.Fprintf(os.Stderr, "\nFinished streaming to stdout.\n")
+		if useANSI {
+			fmt.Fprintln(os.Stderr)
+		}
+		if !opts.Quiet {
+			fmt.Fprintln(os.Stderr, "Finished streaming to stdout.")
+		}
 		return "-", nil
 	}
 
@@ -267,14 +357,14 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 	}
 
 	if len(existingFiles) > 0 {
-		match, err := FindExistingMatch(ctx, client, existingFiles, chunklistURL, validSegments, vr.Referer)
+		match, err := FindExistingMatch(ctx, client, existingFiles, chunklistURL, validSegments, vr.Referer, vr.Headers)
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
 		if err != nil {
 			log.Printf("Warning: could not verify existing files (%v); proceeding with new file %s", err, outputFile)
 		} else if match != "" {
-			fmt.Printf("Already downloaded: %s\n", match)
+			fmt.Fprintf(os.Stderr, "Already downloaded: %s\n", match)
 			return match, nil
 		}
 	}
@@ -287,8 +377,10 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 		return "", fmt.Errorf("failed to create temporary parts directory: %w", err)
 	}
 
-	fmt.Printf("Downloading: %s\n", title)
-	fmt.Printf("Downloading %d segments (Resolution: %s)...\n", len(validSegments), selectedRes)
+	if !opts.Quiet {
+		fmt.Fprintf(os.Stderr, "Downloading: %s\n", title)
+		fmt.Fprintf(os.Stderr, "Downloading %d segments (Resolution: %s, Downloader: %s)...\n", len(validSegments), selectedRes, ed)
+	}
 
 	var completedChunks int32
 	var totalDownloadedBytes uint64
@@ -313,47 +405,54 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 		workerCount = pendingCount
 	}
 
+	var perWorkerRate int64
+	if opts.RateLimit > 0 && workerCount > 0 {
+		perWorkerRate = max(opts.RateLimit/int64(workerCount), 1024)
+	}
+
 	uiCtx, uiCancel := context.WithCancel(context.Background())
 	var uiWg sync.WaitGroup
-	uiWg.Add(1)
-	go func(initialBytes uint64) {
-		defer uiWg.Done()
-		ticker := time.NewTicker(250 * time.Millisecond)
-		defer ticker.Stop()
+	if useANSI {
+		uiWg.Add(1)
+		go func(initialBytes uint64) {
+			defer uiWg.Done()
+			ticker := time.NewTicker(250 * time.Millisecond)
+			defer ticker.Stop()
 
-		lastBytes := initialBytes
-		lastTime := time.Now()
+			lastBytes := initialBytes
+			lastTime := time.Now()
 
-		for {
-			select {
-			case <-uiCtx.Done():
-				return
-			case t := <-ticker.C:
-				currentBytes := atomic.LoadUint64(&totalDownloadedBytes)
-				completed := atomic.LoadInt32(&completedChunks)
-				workers := atomic.LoadInt32(&activeWorkers)
+			for {
+				select {
+				case <-uiCtx.Done():
+					return
+				case t := <-ticker.C:
+					currentBytes := atomic.LoadUint64(&totalDownloadedBytes)
+					completed := atomic.LoadInt32(&completedChunks)
+					workers := atomic.LoadInt32(&activeWorkers)
 
-				duration := t.Sub(lastTime).Seconds()
-				var speed float64
-				if duration > 0 && currentBytes >= lastBytes {
-					speed = float64(currentBytes-lastBytes) / duration
+					duration := t.Sub(lastTime).Seconds()
+					var speed float64
+					if duration > 0 && currentBytes >= lastBytes {
+						speed = float64(currentBytes-lastBytes) / duration
+					}
+
+					lastBytes = currentBytes
+					lastTime = t
+
+					percent := float64(completed) / float64(len(validSegments)) * 100
+
+					fmt.Fprintf(os.Stderr, "\r\033[K[%s] %.1f%% (%d/%d parts) | %s | %s/s | Workers: %d",
+						common.FormatProgressBar(percent, 20),
+						percent, completed, len(validSegments),
+						common.FormatBytes(currentBytes),
+						common.FormatBytes(uint64(speed)),
+						workers,
+					)
 				}
-
-				lastBytes = currentBytes
-				lastTime = t
-
-				percent := float64(completed) / float64(len(validSegments)) * 100
-
-				fmt.Printf("\r\033[K[%s] %.1f%% (%d/%d parts) | %s | %s/s | Workers: %d",
-					common.FormatProgressBar(percent, 20),
-					percent, completed, len(validSegments),
-					common.FormatBytes(currentBytes),
-					common.FormatBytes(uint64(speed)),
-					workers,
-				)
 			}
-		}
-	}(atomic.LoadUint64(&totalDownloadedBytes))
+		}(atomic.LoadUint64(&totalDownloadedBytes))
+	}
 
 	downloadCtx, downloadCancel := context.WithCancel(ctx)
 	defer downloadCancel()
@@ -362,9 +461,7 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 	errChan := make(chan error, workerCount+1)
 
 	for w := 0; w < workerCount; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for i := range jobs {
 				if downloadCtx.Err() != nil {
 					return
@@ -388,6 +485,7 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 				waitTime := 2 * time.Second
 
 				atomic.AddInt32(&activeWorkers, 1)
+			retryLoop:
 				for attempt := 1; attempt <= common.MaxRetries; attempt++ {
 					if downloadCtx.Err() != nil {
 						lastErr = downloadCtx.Err()
@@ -396,15 +494,49 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 
 					if attempt > 1 {
 						atomic.AddInt32(&activeWorkers, -1)
+						timer := time.NewTimer(waitTime)
 						select {
-						case <-time.After(waitTime):
+						case <-timer.C:
+							atomic.AddInt32(&activeWorkers, 1)
 						case <-downloadCtx.Done():
+							timer.Stop()
 							atomic.AddInt32(&activeWorkers, 1)
 							lastErr = downloadCtx.Err()
-							break
+							break retryLoop
 						}
-						atomic.AddInt32(&activeWorkers, 1)
 						waitTime *= 2
+					}
+
+					if ed != "native" {
+						extVR := buildExternalVR(client, vr, segURL)
+						var dlErr error
+						switch ed {
+						case "curl":
+							dlErr = RunCurlDownloader(downloadCtx, &extVR, segURL.String(), tmpPartFile, false, extraArgs, perWorkerRate, true)
+						case "wget":
+							dlErr = RunWgetDownloader(downloadCtx, &extVR, segURL.String(), tmpPartFile, false, extraArgs, perWorkerRate, true)
+						case "aria2c":
+							dlErr = RunAria2cDownloader(downloadCtx, &extVR, segURL.String(), tmpPartFile, extraArgs, perWorkerRate, true)
+						}
+						if dlErr != nil {
+							_ = os.Remove(tmpPartFile)
+							lastErr = dlErr
+							continue
+						}
+						segSize, valErr := ValidateTSSegmentFile(tmpPartFile)
+						if valErr != nil {
+							_ = os.Remove(tmpPartFile)
+							lastErr = valErr
+							continue
+						}
+						if err := os.Rename(tmpPartFile, partFile); err != nil {
+							_ = os.Remove(tmpPartFile)
+							lastErr = err
+							continue
+						}
+						atomic.AddUint64(&totalDownloadedBytes, uint64(segSize))
+						lastErr = nil
+						break
 					}
 
 					segCtx, segCancel := context.WithTimeout(downloadCtx, 90*time.Second)
@@ -415,7 +547,22 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 						continue
 					}
 					reqSeg.Header.Set("User-Agent", common.UserAgent)
-					reqSeg.Header.Set("Referer", vr.Referer)
+					if vr.Referer != "" && !strings.ContainsAny(vr.Referer, "\r\n") {
+						reqSeg.Header.Set("Referer", vr.Referer)
+						if origin := common.OriginFromURL(vr.Referer); origin != "" {
+							reqSeg.Header.Set("Origin", origin)
+						}
+					}
+					for k, v := range vr.Headers {
+						if strings.TrimSpace(k) == "" || strings.ContainsAny(k, "\r\n") || strings.ContainsAny(v, "\r\n") {
+							continue
+						}
+						if v == "" {
+							reqSeg.Header.Del(k)
+						} else {
+							reqSeg.Header.Set(k, v)
+						}
+					}
 					reqSeg.Header.Set("Accept-Encoding", "identity")
 
 					respSeg, err := client.Do(reqSeg)
@@ -449,8 +596,12 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 						continue
 					}
 
+					bodyReader := io.LimitReader(respSeg.Body, common.MaxSegmentBytes+1)
+					if limiter != nil {
+						bodyReader = common.NewRateLimitedReader(segCtx, bodyReader, limiter)
+					}
 					pr := &progressReader{
-						Reader:  io.LimitReader(respSeg.Body, common.MaxSegmentBytes+1),
+						Reader:  bodyReader,
 						counter: &totalDownloadedBytes,
 					}
 					written, copyErr := io.Copy(out, pr)
@@ -469,7 +620,7 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 						segErr = closeErr
 					case written > common.MaxSegmentBytes:
 						segErr = fmt.Errorf("segment exceeded maximum size of %d bytes", common.MaxSegmentBytes)
-					case expectedLen > 0 && written != expectedLen:
+					case expectedLen > 0 && !respSeg.Uncompressed && written != expectedLen:
 						segErr = fmt.Errorf("incomplete segment read (%d of %d bytes)", written, expectedLen)
 					default:
 						_, segErr = ValidateTSSegmentFile(tmpPartFile)
@@ -511,7 +662,7 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 
 				atomic.AddInt32(&completedChunks, 1)
 			}
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -528,13 +679,17 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 	}
 
 	currentBytes := atomic.LoadUint64(&totalDownloadedBytes)
-	fmt.Printf("\r\033[K[%s] 100.0%% (%d/%d parts) | %s | 0 B/s | Workers: 0\n",
-		common.FormatProgressBar(100.0, 20),
-		len(validSegments), len(validSegments),
-		common.FormatBytes(currentBytes),
-	)
+	if useANSI {
+		fmt.Fprintf(os.Stderr, "\r\033[K[%s] 100.0%% (%d/%d parts) | %s | 0 B/s | Workers: 0\n",
+			common.FormatProgressBar(100.0, 20),
+			len(validSegments), len(validSegments),
+			common.FormatBytes(currentBytes),
+		)
+	}
 
-	fmt.Printf("Stitching segments into %s...\n", outputFile)
+	if !opts.Quiet {
+		fmt.Fprintf(os.Stderr, "Stitching segments into %s...\n", outputFile)
+	}
 
 	tmpOutputFile := outputFile + ".tmp"
 	finalOut, err := os.OpenFile(tmpOutputFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
@@ -590,7 +745,7 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 		return "", fmt.Errorf("failed to close output file: %w", err)
 	}
 
-	if err := os.Rename(tmpOutputFile, outputFile); err != nil {
+	if err := common.SafeReplaceFile(tmpOutputFile, outputFile); err != nil {
 		_ = os.Remove(tmpOutputFile)
 		return "", fmt.Errorf("failed to move completed file into place: %w", err)
 	}
@@ -599,8 +754,91 @@ func DownloadVideo(ctx context.Context, client *http.Client, vr *extractor.Video
 		log.Printf("Warning: failed to remove temporary parts directory %s: %v", partsDir, err)
 	}
 
-	fmt.Printf("Success: %s saved to %s\n", title, outputFile)
+	if !opts.Quiet {
+		fmt.Fprintf(os.Stderr, "Success: %s saved to %s\n", title, outputFile)
+	}
 	return outputFile, nil
+}
+
+func streamSegmentToStdout(ctx context.Context, client *http.Client, segURL *url.URL, referer string, headers map[string]string, limiter *common.RateLimiter) error {
+	waitTime := 2 * time.Second
+	var lastErr error
+
+	for attempt := 1; attempt <= common.MaxRetries; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if attempt > 1 {
+			timer := time.NewTimer(waitTime)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			}
+			waitTime *= 2
+		}
+
+		reqCtx, cancel := context.WithTimeout(ctx, common.DefaultTimeout)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, segURL.String(), nil)
+		if err != nil {
+			cancel()
+			return err
+		}
+		req.Header.Set("User-Agent", common.UserAgent)
+		if referer != "" && !strings.ContainsAny(referer, "\r\n") {
+			req.Header.Set("Referer", referer)
+			if origin := common.OriginFromURL(referer); origin != "" {
+				req.Header.Set("Origin", origin)
+			}
+		}
+		for k, v := range headers {
+			if strings.TrimSpace(k) == "" || strings.ContainsAny(k, "\r\n") || strings.ContainsAny(v, "\r\n") {
+				continue
+			}
+			if v == "" {
+				req.Header.Del(k)
+			} else {
+				req.Header.Set(k, v)
+			}
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			wait := common.RetryDelay(resp, waitTime)
+			retry := common.ShouldRetryStatus(resp.StatusCode)
+			statusErr := fmt.Errorf("HTTP %s", resp.Status)
+			resp.Body.Close()
+			cancel()
+			if !retry {
+				return statusErr
+			}
+			lastErr = statusErr
+			waitTime = wait
+			continue
+		}
+
+		reader := io.LimitReader(resp.Body, common.MaxSegmentBytes+1)
+		if limiter != nil {
+			reader = common.NewRateLimitedReader(reqCtx, reader, limiter)
+		}
+		written, copyErr := io.Copy(os.Stdout, reader)
+		resp.Body.Close()
+		cancel()
+		if copyErr != nil {
+			return copyErr
+		}
+		if written > common.MaxSegmentBytes {
+			return fmt.Errorf("segment exceeded maximum size of %d bytes", common.MaxSegmentBytes)
+		}
+		return nil
+	}
+	return lastErr
 }
 
 func isDirectVideoURL(u *url.URL) bool {
@@ -608,17 +846,26 @@ func isDirectVideoURL(u *url.URL) bool {
 }
 
 func downloadDirectVideo(ctx context.Context, client *http.Client, vr *extractor.VideoResult, targetURL *url.URL, opts common.DownloadOptions) (string, error) {
+	limiter := common.NewRateLimiter(opts.RateLimit)
+	useANSI := !opts.Quiet && common.AllowProgressANSI(os.Stderr)
+
 	if opts.ToStdout {
 		req, err := http.NewRequestWithContext(ctx, "GET", targetURL.String(), nil)
 		if err != nil {
 			return "", err
 		}
 		req.Header.Set("User-Agent", common.UserAgent)
-		if vr != nil && vr.Referer != "" {
+		if vr != nil && vr.Referer != "" && !strings.ContainsAny(vr.Referer, "\r\n") {
 			req.Header.Set("Referer", vr.Referer)
+			if origin := common.OriginFromURL(vr.Referer); origin != "" {
+				req.Header.Set("Origin", origin)
+			}
 		}
 		if vr != nil {
 			for k, v := range vr.Headers {
+				if strings.TrimSpace(k) == "" || strings.ContainsAny(k, "\r\n") || strings.ContainsAny(v, "\r\n") {
+					continue
+				}
 				req.Header.Set(k, v)
 			}
 		}
@@ -633,7 +880,8 @@ func downloadDirectVideo(ctx context.Context, client *http.Client, vr *extractor
 			return "", fmt.Errorf("unexpected status %d while streaming to stdout", resp.StatusCode)
 		}
 
-		_, err = io.Copy(os.Stdout, resp.Body)
+		reader := common.NewRateLimitedReader(ctx, resp.Body, limiter)
+		_, err = io.Copy(os.Stdout, reader)
 		if err != nil {
 			return "", fmt.Errorf("failed piping direct video to stdout: %w", err)
 		}
@@ -653,32 +901,26 @@ func downloadDirectVideo(ctx context.Context, client *http.Client, vr *extractor
 
 	var totalSize int64 = -1
 	if stat, err := os.Stat(outputFile); err == nil && stat.Size() > 0 {
-		if req, reqErr := http.NewRequestWithContext(ctx, "HEAD", targetURL.String(), nil); reqErr == nil {
-			req.Header.Set("User-Agent", common.UserAgent)
-			if vr.Referer != "" {
-				req.Header.Set("Referer", vr.Referer)
-			}
-			for k, v := range vr.Headers {
-				req.Header.Set(k, v)
-			}
-			if resp, doErr := client.Do(req); doErr == nil {
-				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-					totalSize = resp.ContentLength
-				}
-				_ = resp.Body.Close()
-			}
+		if probe, probeErr := common.ProbeRemoteFile(ctx, client, targetURL, vr.Referer, vr.Headers); probeErr == nil && probe.TotalSize > 0 {
+			totalSize = probe.TotalSize
 		}
 		if totalSize > 0 && stat.Size() == totalSize {
-			fmt.Printf("File already downloaded: %s\n", outputFile)
+			if !opts.Quiet {
+				fmt.Fprintf(os.Stderr, "File already downloaded: %s\n", outputFile)
+			}
 			return outputFile, nil
 		}
 		if totalSize <= 0 {
-			fmt.Printf("File already exists: %s\n", outputFile)
+			if !opts.Quiet {
+				fmt.Fprintf(os.Stderr, "File already exists: %s\n", outputFile)
+			}
 			return outputFile, nil
 		}
 	}
 
-	fmt.Printf("Downloading: %s\n", title)
+	if !opts.Quiet {
+		fmt.Fprintf(os.Stderr, "Downloading: %s\n", title)
+	}
 
 	var startOffset int64 = 0
 	if stat, err := os.Stat(partFile); err == nil && stat.Size() > 0 {
@@ -690,10 +932,16 @@ func downloadDirectVideo(ctx context.Context, client *http.Client, vr *extractor
 		return "", err
 	}
 	getReq.Header.Set("User-Agent", common.UserAgent)
-	if vr.Referer != "" {
+	if vr.Referer != "" && !strings.ContainsAny(vr.Referer, "\r\n") {
 		getReq.Header.Set("Referer", vr.Referer)
+		if origin := common.OriginFromURL(vr.Referer); origin != "" {
+			getReq.Header.Set("Origin", origin)
+		}
 	}
 	for k, v := range vr.Headers {
+		if strings.TrimSpace(k) == "" || strings.ContainsAny(k, "\r\n") || strings.ContainsAny(v, "\r\n") {
+			continue
+		}
 		getReq.Header.Set(k, v)
 	}
 
@@ -705,23 +953,27 @@ func downloadDirectVideo(ctx context.Context, client *http.Client, vr *extractor
 	if err != nil {
 		return "", fmt.Errorf("failed to start download: %w", err)
 	}
-	defer getResp.Body.Close()
+	defer func() {
+		if getResp != nil && getResp.Body != nil {
+			_ = getResp.Body.Close()
+		}
+	}()
 
 	if getResp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
 		if totalSize > 0 && startOffset >= totalSize {
 			if err := os.Rename(partFile, outputFile); err == nil {
-				fmt.Printf("File already downloaded: %s\n", outputFile)
+				fmt.Fprintf(os.Stderr, "File already downloaded: %s\n", outputFile)
 				return outputFile, nil
 			}
 		}
-		// Reset offset and retry without Range
+		_ = getResp.Body.Close()
+		getResp = nil
 		startOffset = 0
 		getReq.Header.Del("Range")
 		retryResp, err := client.Do(getReq)
 		if err != nil {
 			return "", fmt.Errorf("failed to restart download from beginning: %w", err)
 		}
-		getResp.Body.Close()
 		getResp = retryResp
 	}
 
@@ -753,57 +1005,58 @@ func downloadDirectVideo(ctx context.Context, client *http.Client, vr *extractor
 	}
 
 	var downloaded uint64 = uint64(startOffset)
+	bodyReader := common.NewRateLimitedReader(ctx, getResp.Body, limiter)
 	pr := &progressReader{
-		Reader:  getResp.Body,
+		Reader:  bodyReader,
 		counter: &downloaded,
 	}
 
 	uiCtx, uiCancel := context.WithCancel(ctx)
 	defer uiCancel()
 	var uiWg sync.WaitGroup
-	uiWg.Add(1)
-	go func() {
-		defer uiWg.Done()
-		ticker := time.NewTicker(250 * time.Millisecond)
-		defer ticker.Stop()
-		lastBytes := downloaded
-		lastTime := time.Now()
+	if useANSI {
+		uiWg.Go(func() {
+			ticker := time.NewTicker(250 * time.Millisecond)
+			defer ticker.Stop()
+			lastBytes := downloaded
+			lastTime := time.Now()
 
-		for {
-			select {
-			case <-uiCtx.Done():
-				return
-			case now := <-ticker.C:
-				currBytes := atomic.LoadUint64(&downloaded)
-				deltaBytes := currBytes - lastBytes
-				deltaTime := now.Sub(lastTime).Seconds()
-				var speed float64
-				if deltaTime > 0 {
-					speed = float64(deltaBytes) / deltaTime
-				}
-				lastBytes = currBytes
-				lastTime = now
+			for {
+				select {
+				case <-uiCtx.Done():
+					return
+				case now := <-ticker.C:
+					currBytes := atomic.LoadUint64(&downloaded)
+					deltaBytes := currBytes - lastBytes
+					deltaTime := now.Sub(lastTime).Seconds()
+					var speed float64
+					if deltaTime > 0 {
+						speed = float64(deltaBytes) / deltaTime
+					}
+					lastBytes = currBytes
+					lastTime = now
 
-				if totalSize > 0 {
-					percent := (float64(currBytes) / float64(totalSize)) * 100.0
-					fmt.Printf("\r\033[K[%s] %.1f%% | %s / %s | %s/s",
-						common.FormatProgressBar(percent, 20),
-						percent,
-						common.FormatBytes(currBytes),
-						common.FormatBytes(uint64(totalSize)),
-						common.FormatBytes(uint64(speed)),
-					)
-				} else {
-					fmt.Printf("\r\033[K%s | %s/s",
-						common.FormatBytes(currBytes),
-						common.FormatBytes(uint64(speed)),
-					)
+					if totalSize > 0 {
+						percent := (float64(currBytes) / float64(totalSize)) * 100.0
+						fmt.Fprintf(os.Stderr, "\r\033[K[%s] %.1f%% | %s / %s | %s/s",
+							common.FormatProgressBar(percent, 20),
+							percent,
+							common.FormatBytes(currBytes),
+							common.FormatBytes(uint64(totalSize)),
+							common.FormatBytes(uint64(speed)),
+						)
+					} else {
+						fmt.Fprintf(os.Stderr, "\r\033[K%s | %s/s",
+							common.FormatBytes(currBytes),
+							common.FormatBytes(uint64(speed)),
+						)
+					}
 				}
 			}
-		}
-	}()
+		})
+	}
 
-	_, copyErr := io.Copy(out, pr)
+	written, copyErr := io.Copy(out, pr)
 	syncErr := out.Sync()
 	closeErr := out.Close()
 	uiCancel()
@@ -818,16 +1071,23 @@ func downloadDirectVideo(ctx context.Context, client *http.Client, vr *extractor
 	if closeErr != nil {
 		return "", fmt.Errorf("failed to close part file: %w", closeErr)
 	}
+	if getResp.ContentLength > 0 && !getResp.Uncompressed && written != getResp.ContentLength {
+		return "", fmt.Errorf("incomplete download (%d of %d bytes)", written, getResp.ContentLength)
+	}
 
-	if err := os.Rename(partFile, outputFile); err != nil {
+	if err := common.SafeReplaceFile(partFile, outputFile); err != nil {
 		return "", fmt.Errorf("failed to finalize file: %w", err)
 	}
 
 	finalBytes := atomic.LoadUint64(&downloaded)
-	fmt.Printf("\r\033[K[%s] 100.0%% | %s | 0 B/s\n",
-		common.FormatProgressBar(100.0, 20),
-		common.FormatBytes(finalBytes),
-	)
-	fmt.Printf("Success: %s saved to %s\n", title, outputFile)
+	if useANSI {
+		fmt.Fprintf(os.Stderr, "\r\033[K[%s] 100.0%% | %s | 0 B/s\n",
+			common.FormatProgressBar(100.0, 20),
+			common.FormatBytes(finalBytes),
+		)
+	}
+	if !opts.Quiet {
+		fmt.Fprintf(os.Stderr, "Success: %s saved to %s\n", title, outputFile)
+	}
 	return outputFile, nil
 }

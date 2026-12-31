@@ -76,12 +76,13 @@ func (p *PMVClubExtractor) resolveTargetURL(ctx context.Context, client *http.Cl
 					trimmedPath := strings.Trim(path, "/")
 					if trimmedPath != "" && (redirURL.Path == "" || redirURL.Path == "/") {
 						candURL := fmt.Sprintf("%s://%s/video/%s", redirURL.Scheme, redirURL.Host, trimmedPath)
-						candReq, _ := http.NewRequestWithContext(ctx, http.MethodHead, candURL, nil)
-						candReq.Header.Set("User-Agent", common.UserAgent)
-						if candResp, err := client.Do(candReq); err == nil {
-							candResp.Body.Close()
-							if candResp.StatusCode == http.StatusOK {
-								return url.Parse(candURL)
+						if candReq, reqErr := http.NewRequestWithContext(ctx, http.MethodHead, candURL, nil); reqErr == nil {
+							candReq.Header.Set("User-Agent", common.UserAgent)
+							if candResp, err := client.Do(candReq); err == nil {
+								candResp.Body.Close()
+								if candResp.StatusCode == http.StatusOK {
+									return url.Parse(candURL)
+								}
 							}
 						}
 					}
@@ -180,7 +181,7 @@ func (p *PMVClubExtractor) extractGallery(ctx context.Context, client *http.Clie
 		iSlug := im[2]
 		rawURLs := im[3]
 		var imgURLs []string
-		for _, u := range strings.Split(rawURLs, ",") {
+		for u := range strings.SplitSeq(rawURLs, ",") {
 			u = strings.Trim(strings.TrimSpace(u), `"`)
 			u = p.normalizeGoonMedia(u)
 			if strings.HasPrefix(u, "http") {
@@ -269,7 +270,7 @@ func (p *PMVClubExtractor) extractImagePost(ctx context.Context, client *http.Cl
 	var imgURLs []string
 	reImgUrls := regexp.MustCompile(`\\?"imageUrls\\?":\s*\[([^\]]+)\]`)
 	if m := reImgUrls.FindStringSubmatch(normalized); len(m) > 1 {
-		for _, raw := range strings.Split(m[1], ",") {
+		for raw := range strings.SplitSeq(m[1], ",") {
 			clean := strings.Trim(strings.TrimSpace(raw), `\"' `)
 			clean = p.normalizeGoonMedia(clean)
 			if strings.HasPrefix(clean, "http") {
@@ -340,10 +341,11 @@ func (p *PMVClubExtractor) extractVideo(ctx context.Context, client *http.Client
 	return &Result{
 		Type: ResultTypeVideo,
 		Video: &VideoResult{
-			Title:     title,
-			PageURL:   urlStr,
-			StreamURL: m3u8URL.String(),
-			Referer:   urlStr,
+			Title:        title,
+			PageURL:      urlStr,
+			StreamURL:    m3u8URL.String(),
+			ThumbnailURL: extractThumbnailFromHTML(bodyStr, pageURL),
+			Referer:      urlStr,
 		},
 	}, nil
 }

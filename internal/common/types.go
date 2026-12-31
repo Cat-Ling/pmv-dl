@@ -33,24 +33,26 @@ type DownloadOptions struct {
 	Cookies            string   // path to cookie file or raw cookie string
 	CookiesFromBrowser string   // browser spec (e.g. "chrome", "firefox", "brave:Default")
 	Headers            []string // custom headers (e.g. "Header: Value")
+	RateLimit          int64    // maximum download rate in bytes/sec (0 = unlimited)
 
 	// Downloader selection & arguments
-	Downloader     string // e.g. "native", "ffmpeg", "aria2c", or "m3u8:native,http:aria2c"
-	DownloaderArgs string // e.g. "ffmpeg:-loglevel warning"
+	Downloader     string   // e.g. "native", "ffmpeg", "aria2c", or "m3u8:native,http:aria2c"
+	DownloaderArgs []string // repeatable args specs (e.g. "ffmpeg:-loglevel warning")
 
-	// Piping
+	// Piping & output control
 	ToStdout bool // true when output is "-" or -o -
+	Quiet    bool // suppress non-error info/progress output on stderr
 
 	// Postprocessing options
-	ExtractAudio   bool   // -x, --extract-audio
-	AudioFormat    string // --audio-format (best, mp3, aac, m4a, opus, flac, wav)
-	AudioQuality   string // --audio-quality (0-9 or 128k, 192k, 320k)
-	RemuxVideo     string // --remux-video (mp4, mkv, mov, webm, ts)
-	RecodeVideo    string // --recode-video (mp4, mkv, webm, avi)
-	EmbedMetadata  bool   // --embed-metadata, --add-metadata
-	EmbedThumbnail bool   // --embed-thumbnail
-	KeepVideo      bool   // -k, --keep-video
-	ExecCmd        string // --exec CMD
-	PostProcArgs   string // --postprocessor-args, --ppa
-	FFmpegLocation string // --ffmpeg-location
+	ExtractAudio   bool     // -x, --extract-audio
+	AudioFormat    string   // --audio-format (best, mp3, aac, m4a, opus, flac, wav)
+	AudioQuality   string   // --audio-quality (0-9 or 128k, 192k, 320k)
+	RemuxVideo     string   // --remux-video (mp4, mkv, mov, webm, ts)
+	RecodeVideo    string   // --recode-video (mp4, mkv, webm, avi)
+	EmbedMetadata  bool     // --embed-metadata, --add-metadata
+	EmbedThumbnail bool     // --embed-thumbnail
+	KeepVideo      bool     // -k, --keep-video
+	ExecCmd        string   // --exec CMD
+	PostProcArgs   []string // repeatable --postprocessor-args, --ppa
+	FFmpegLocation string   // --ffmpeg-location
 }

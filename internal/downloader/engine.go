@@ -28,16 +28,18 @@ func Download(ctx context.Context, client *http.Client, res *extractor.Result, o
 			return nil
 		}
 		return postprocessor.RunPipeline(ctx, &postprocessor.MediaInfo{
-			FilePath: filePath,
-			Title:    res.Video.Title,
-			Referer:  res.Video.Referer,
+			FilePath:     filePath,
+			Title:        res.Video.Title,
+			ThumbnailURL: res.Video.ThumbnailURL,
+			Referer:      res.Video.Referer,
+			HTTPClient:   client,
 		}, opts)
 
 	case extractor.ResultTypeImage:
 		if res.Image == nil {
 			return fmt.Errorf("image result is missing")
 		}
-		return DownloadImage(ctx, client, res.Image, opts.OutputDir)
+		return DownloadImage(ctx, client, res.Image, opts)
 
 	case extractor.ResultTypePlaylist:
 		if res.Playlist == nil {

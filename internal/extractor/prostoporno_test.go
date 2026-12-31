@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"os"
 	"testing"
 	"time"
 
@@ -172,6 +173,9 @@ func TestProstoPornoVideoListingMock(t *testing.T) {
 }
 
 func TestProstoPornoLiveVideo(t *testing.T) {
+	if os.Getenv("PMVDL_LIVE_TESTS") != "1" {
+		t.Skip("skipping live network test; set PMVDL_LIVE_TESTS=1 to run")
+	}
 	client, err := common.NewHTTPClient()
 	if err != nil {
 		t.Fatalf("failed to create client: %v", err)
@@ -202,6 +206,9 @@ func TestProstoPornoLiveVideo(t *testing.T) {
 }
 
 func TestProstoPornoLiveAlbum(t *testing.T) {
+	if os.Getenv("PMVDL_LIVE_TESTS") != "1" {
+		t.Skip("skipping live network test; set PMVDL_LIVE_TESTS=1 to run")
+	}
 	client, err := common.NewHTTPClient()
 	if err != nil {
 		t.Fatalf("failed to create client: %v", err)

@@ -152,10 +152,11 @@ func (s *StarWanksExtractor) extractVideo(ctx context.Context, client *http.Clie
 	return &Result{
 		Type: ResultTypeVideo,
 		Video: &VideoResult{
-			Title:     title,
-			PageURL:   pageURL,
-			StreamURL: validStream.String(),
-			Referer:   pageURL,
+			Title:        title,
+			PageURL:      pageURL,
+			StreamURL:    validStream.String(),
+			ThumbnailURL: extractThumbnailFromHTML(bodyStr, targetURL),
+			Referer:      pageURL,
 		},
 	}, nil
 }

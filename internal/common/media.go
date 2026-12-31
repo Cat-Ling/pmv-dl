@@ -4,6 +4,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 )
 
@@ -326,7 +327,13 @@ func IsImageExtension(ext string) bool {
 	return imageExtSet[clean]
 }
 
-// DispositionFilename extracts the filename parameter from a Content-Disposition header.
+var (
+	reCDFilenameStar = regexp.MustCompile(`(?i)filename\*\s*=\s*([^;]+)`)
+	reCDFilename     = regexp.MustCompile(`(?i)filename\s*=\s*"?([^";]+)"?`)
+)
+
+// DispositionFilename extracts the filename parameter from a Content-Disposition header,
+// falling back to RFC 5987 percent-decoding when mime.ParseMediaType does not parse it.
 func DispositionFilename(headers http.Header) string {
 	if headers == nil {
 		return ""
@@ -335,14 +342,35 @@ func DispositionFilename(headers http.Header) string {
 	if cd == "" {
 		return ""
 	}
-	_, params, err := mime.ParseMediaType(cd)
-	if err != nil {
-		return ""
+	if _, params, err := mime.ParseMediaType(cd); err == nil {
+		if fn := strings.TrimSpace(params["filename*"]); fn != "" {
+			return fn
+		}
+		if fn := strings.TrimSpace(params["filename"]); fn != "" {
+			return fn
+		}
 	}
-	if fn := strings.TrimSpace(params["filename*"]); fn != "" {
-		return fn
+	if m := reCDFilenameStar.FindStringSubmatch(cd); len(m) > 1 {
+		raw := strings.Trim(strings.TrimSpace(m[1]), `"`)
+		if _, encoded, ok := strings.Cut(raw, "''"); ok {
+			raw = encoded
+		}
+		if decoded, err := url.QueryUnescape(raw); err == nil && decoded != "" {
+			return decoded
+		}
+		if decoded, err := url.PathUnescape(raw); err == nil && decoded != "" {
+			return decoded
+		}
+		return raw
 	}
-	return strings.TrimSpace(params["filename"])
+	if m := reCDFilename.FindStringSubmatch(cd); len(m) > 1 {
+		raw := strings.TrimSpace(m[1])
+		if decoded, err := url.PathUnescape(raw); err == nil && decoded != "" {
+			return decoded
+		}
+		return raw
+	}
+	return ""
 }
 
 // DetectExtFromHeaders implements yt-dlp's urlhandle_detect_ext priority chain:

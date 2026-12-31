@@ -227,10 +227,11 @@ func (n *NoodleMagazineExtractor) ExtractFromHTML(ctx context.Context, client *h
 	return &Result{
 		Type: ResultTypeVideo,
 		Video: &VideoResult{
-			Title:     title,
-			PageURL:   targetURL.String(),
-			StreamURL: validStream.String(),
-			Referer:   referer,
+			Title:        title,
+			PageURL:      targetURL.String(),
+			StreamURL:    validStream.String(),
+			ThumbnailURL: extractThumbnailFromHTML(bodyStr, targetURL),
+			Referer:      referer,
 		},
 	}, nil
 }

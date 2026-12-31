@@ -129,10 +129,11 @@ func (e *EbalovoExtractor) extractVideo(ctx context.Context, client *http.Client
 	return &Result{
 		Type: ResultTypeVideo,
 		Video: &VideoResult{
-			Title:     title,
-			PageURL:   targetURL.String(),
-			StreamURL: streamURL,
-			Referer:   targetURL.String(),
+			Title:        title,
+			PageURL:      targetURL.String(),
+			StreamURL:    streamURL,
+			ThumbnailURL: extractThumbnailFromHTML(bodyStr, targetURL),
+			Referer:      targetURL.String(),
 		},
 	}, nil
 }

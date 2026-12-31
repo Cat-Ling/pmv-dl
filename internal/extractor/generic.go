@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"pmv-dl/internal/common"
 )
@@ -83,10 +85,110 @@ func (g *GenericExtractor) Match(u *url.URL) bool {
 }
 
 func (g *GenericExtractor) Extract(ctx context.Context, client *http.Client, targetURL *url.URL, opts common.DownloadOptions) (*Result, error) {
-	return g.extractWithRedirectDepth(ctx, client, targetURL, opts, 0)
+	return g.extractWithRedirectDepth(ctx, client, targetURL, opts, "", 0)
 }
 
-func (g *GenericExtractor) extractWithRedirectDepth(ctx context.Context, client *http.Client, targetURL *url.URL, opts common.DownloadOptions, depth int) (*Result, error) {
+func (g *GenericExtractor) openWithRetry(ctx context.Context, client *http.Client, urlStr, referer string) (*http.Response, context.CancelFunc, error) {
+	waitTime := 2 * time.Second
+	var lastErr error
+
+	for attempt := 1; attempt <= common.MaxRetries; attempt++ {
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		if attempt > 1 {
+			timer := time.NewTimer(waitTime)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, nil, ctx.Err()
+			}
+			waitTime *= 2
+		}
+
+		reqCtx, cancel := context.WithTimeout(ctx, common.DefaultTimeout)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, urlStr, nil)
+		if err != nil {
+			cancel()
+			return nil, nil, err
+		}
+		req.Header.Set("User-Agent", common.UserAgent)
+		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
+		req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+		if referer != "" && !strings.ContainsAny(referer, "\r\n") {
+			req.Header.Set("Referer", referer)
+			if origin := common.OriginFromURL(referer); origin != "" {
+				req.Header.Set("Origin", origin)
+			}
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			wait := common.RetryDelay(resp, waitTime)
+			statusErr := fmt.Errorf("HTTP %s", resp.Status)
+			retry := common.ShouldRetryStatus(resp.StatusCode)
+			resp.Body.Close()
+			cancel()
+			if !retry {
+				return nil, nil, statusErr
+			}
+			lastErr = statusErr
+			waitTime = wait
+			continue
+		}
+		return resp, cancel, nil
+	}
+	return nil, nil, lastErr
+}
+
+func (g *GenericExtractor) directTitle(targetURL *url.URL, dispFilename, referer string) string {
+	if dispFilename != "" {
+		stem := strings.TrimSuffix(filepath.Base(dispFilename), filepath.Ext(dispFilename))
+		if stem != "" {
+			return common.SanitizeFilename(stem)
+		}
+	}
+	title := g.cleanBaseTitle(targetURL.Path)
+	if (title == "" || title == "video") && referer != "" {
+		if refURL, err := url.Parse(referer); err == nil {
+			if refTitle := g.cleanBaseTitle(refURL.Path); refTitle != "" && refTitle != "video" {
+				title = refTitle
+			}
+		}
+	}
+	return common.SanitizeFilename(title)
+}
+
+func extractJSONLDVideoObjects(raw any, out *[]map[string]any) {
+	switch v := raw.(type) {
+	case map[string]any:
+		if typ, ok := v["@type"].(string); ok && strings.Contains(typ, "VideoObject") {
+			*out = append(*out, v)
+		} else if types, ok := v["@type"].([]any); ok {
+			for _, t := range types {
+				if ts, ok := t.(string); ok && strings.Contains(ts, "VideoObject") {
+					*out = append(*out, v)
+					break
+				}
+			}
+		}
+		if graph, ok := v["@graph"]; ok {
+			extractJSONLDVideoObjects(graph, out)
+		}
+	case []any:
+		for _, item := range v {
+			extractJSONLDVideoObjects(item, out)
+		}
+	}
+}
+
+func (g *GenericExtractor) extractWithRedirectDepth(ctx context.Context, client *http.Client, targetURL *url.URL, opts common.DownloadOptions, referer string, depth int) (*Result, error) {
 	if depth > 3 {
 		return nil, fmt.Errorf("exceeded maximum redirect depth in generic extractor")
 	}
@@ -95,57 +197,100 @@ func (g *GenericExtractor) extractWithRedirectDepth(ctx context.Context, client 
 
 	// 1. Direct media link check (URL path ends in media extension)
 	if reGenericDirectExt.MatchString(targetURL.Path) || common.IsKnownMediaExtension(common.DetermineExt(targetURL.Path, "")) {
-		title := g.cleanBaseTitle(targetURL.Path)
+		title := g.directTitle(targetURL, "", referer)
 		return &Result{
 			Type: ResultTypeVideo,
 			Video: &VideoResult{
-				Title:     common.SanitizeFilename(title),
+				Title:     title,
 				PageURL:   urlStr,
 				StreamURL: urlStr,
-				Referer:   "",
+				Referer:   referer,
 			},
 		}, nil
 	}
 
-	// 2. Fetch initial bytes / full HTML
-	bodyBytes, finalURL, err := common.FetchBytesWithRetry(ctx, client, urlStr, "", common.MaxHTMLBytes, common.DefaultTimeout)
+	// 2. Streaming GET so large (>16 MiB) extensionless media URLs are detected without buffering.
+	resp, cancel, err := g.openWithRetry(ctx, client, urlStr, referer)
 	if err != nil {
 		return nil, fmt.Errorf("generic extractor failed to fetch %s: %w", urlStr, err)
 	}
-	if finalURL != nil {
-		targetURL = finalURL
+	if resp.Request != nil && resp.Request.URL != nil {
+		targetURL = resp.Request.URL
 		urlStr = targetURL.String()
 	}
 
-	// 3. First bytes sniff: check if the response is an M3U8 manifest directly
-	trimmed := bytes.TrimSpace(bodyBytes)
-	if bytes.HasPrefix(trimmed, []byte("#EXTM3U")) {
-		title := g.cleanBaseTitle(targetURL.Path)
+	ct := resp.Header.Get("Content-Type")
+	dispName := common.DispositionFilename(resp.Header)
+	dispExt := common.DetermineExt(dispName, "")
+	if (common.IsDirectMediaContentType(ct) && !strings.Contains(strings.ToLower(ct), "mpegurl") && !strings.Contains(strings.ToLower(ct), "dash+xml")) ||
+		(strings.HasPrefix(strings.ToLower(ct), "application/octet-stream") && common.IsDirectMediaExtension(dispExt)) {
+		resp.Body.Close()
+		cancel()
 		return &Result{
 			Type: ResultTypeVideo,
 			Video: &VideoResult{
-				Title:     common.SanitizeFilename(title),
+				Title:     g.directTitle(targetURL, dispName, referer),
 				PageURL:   urlStr,
 				StreamURL: urlStr,
-				Referer:   "",
+				Referer:   referer,
 			},
 		}, nil
 	}
 
-	// 4. Sniff non-HTML binary data (yt-dlp: if not is_html(first_bytes))
-	sniffLen := len(bodyBytes)
-	if sniffLen > 512 {
-		sniffLen = 512
+	// 3. Read first 512 bytes to sniff HTML or M3U8 before buffering the rest.
+	var prefixBuf [512]byte
+	nPrefix, prefixErr := io.ReadFull(resp.Body, prefixBuf[:])
+	prefix := prefixBuf[:nPrefix]
+	if prefixErr != nil && prefixErr != io.EOF && prefixErr != io.ErrUnexpectedEOF {
+		resp.Body.Close()
+		cancel()
+		return nil, fmt.Errorf("generic extractor failed reading %s: %w", urlStr, prefixErr)
 	}
-	if !isHTML(bodyBytes[:sniffLen]) {
-		title := g.cleanBaseTitle(targetURL.Path)
+
+	trimmedPrefix := bytes.TrimSpace(prefix)
+	isM3U8 := bytes.HasPrefix(trimmedPrefix, []byte("#EXTM3U"))
+	if !isM3U8 && !isHTML(prefix) {
+		resp.Body.Close()
+		cancel()
 		return &Result{
 			Type: ResultTypeVideo,
 			Video: &VideoResult{
-				Title:     common.SanitizeFilename(title),
+				Title:     g.directTitle(targetURL, dispName, referer),
 				PageURL:   urlStr,
 				StreamURL: urlStr,
-				Referer:   "",
+				Referer:   referer,
+			},
+		}, nil
+	}
+
+	var rest []byte
+	if prefixErr == nil {
+		var readErr error
+		rest, readErr = io.ReadAll(io.LimitReader(resp.Body, common.MaxHTMLBytes-int64(len(prefix))+1))
+		if readErr != nil {
+			resp.Body.Close()
+			cancel()
+			return nil, fmt.Errorf("generic extractor failed reading %s: %w", urlStr, readErr)
+		}
+	}
+	resp.Body.Close()
+	cancel()
+
+	if int64(len(prefix)+len(rest)) > common.MaxHTMLBytes {
+		return nil, fmt.Errorf("response body exceeded maximum allowed size of %d bytes", common.MaxHTMLBytes)
+	}
+	bodyBytes := make([]byte, 0, len(prefix)+len(rest))
+	bodyBytes = append(bodyBytes, prefix...)
+	bodyBytes = append(bodyBytes, rest...)
+
+	if isM3U8 {
+		return &Result{
+			Type: ResultTypeVideo,
+			Video: &VideoResult{
+				Title:     g.directTitle(targetURL, dispName, referer),
+				PageURL:   urlStr,
+				StreamURL: urlStr,
+				Referer:   referer,
 			},
 		}, nil
 	}
@@ -157,7 +302,7 @@ func (g *GenericExtractor) extractWithRedirectDepth(ctx context.Context, client 
 	if m := reGenericRefresh.FindStringSubmatch(bodyStr); len(m) > 1 {
 		redirectTarget := html.UnescapeString(strings.TrimSpace(m[1]))
 		if nextURL, err := common.ResolveURL(targetURL, redirectTarget); err == nil && nextURL.String() != urlStr {
-			return g.extractWithRedirectDepth(ctx, client, nextURL, opts, depth+1)
+			return g.extractWithRedirectDepth(ctx, client, nextURL, opts, urlStr, depth+1)
 		}
 	}
 
@@ -203,27 +348,45 @@ func (g *GenericExtractor) extractWithRedirectDepth(ctx context.Context, client 
 		}
 	}
 
-	// (f) Schema.org JSON-LD VideoObject (yt-dlp: _search_json_ld)
+	// (f) Schema.org JSON-LD VideoObject (object, array, or @graph)
 	var embedFallbackURL string
+	var jsonLDThumb string
 	for _, m := range reGenericJSONLD.FindAllStringSubmatch(bodyStr, -1) {
 		jsonText := strings.TrimSpace(m[1])
 		if !strings.Contains(jsonText, "VideoObject") {
 			continue
 		}
-		var parsed map[string]interface{}
-		if err := json.Unmarshal([]byte(jsonText), &parsed); err == nil {
-			if name, ok := parsed["name"].(string); ok && strings.TrimSpace(name) != "" && videoTitle == "video" {
+		var parsed any
+		if err := json.Unmarshal([]byte(jsonText), &parsed); err != nil {
+			continue
+		}
+		var videoObjs []map[string]any
+		extractJSONLDVideoObjects(parsed, &videoObjs)
+		for _, obj := range videoObjs {
+			if name, ok := obj["name"].(string); ok && strings.TrimSpace(name) != "" && (videoTitle == "" || videoTitle == "video") {
 				videoTitle = strings.TrimSpace(name)
 			}
+			if jsonLDThumb == "" {
+				if tStr, ok := obj["thumbnailUrl"].(string); ok && strings.TrimSpace(tStr) != "" {
+					jsonLDThumb = strings.TrimSpace(tStr)
+				} else if tArr, ok := obj["thumbnailUrl"].([]any); ok {
+					for _, tv := range tArr {
+						if ts, ok := tv.(string); ok && strings.TrimSpace(ts) != "" {
+							jsonLDThumb = strings.TrimSpace(ts)
+							break
+						}
+					}
+				}
+			}
 			if len(candidates) == 0 {
-				if cURL, ok := parsed["contentUrl"].(string); ok && isPlayableCandidateURL(cURL) {
+				if cURL, ok := obj["contentUrl"].(string); ok && isPlayableCandidateURL(cURL) {
 					cURL = strings.TrimSpace(cURL)
 					candidates = append(candidates, FormatCandidate{
 						URL:        cURL,
 						Height:     ParseResolutionHeight(cURL),
 						IsManifest: common.IsManifestExtension(common.DetermineExt(cURL, "")),
 					})
-				} else if eURL, ok := parsed["embedUrl"].(string); ok && strings.TrimSpace(eURL) != "" {
+				} else if eURL, ok := obj["embedUrl"].(string); ok && strings.TrimSpace(eURL) != "" && embedFallbackURL == "" {
 					embedFallbackURL = strings.TrimSpace(eURL)
 				}
 			}
@@ -277,7 +440,7 @@ func (g *GenericExtractor) extractWithRedirectDepth(ctx context.Context, client 
 
 	streamURL := SelectBestCandidate(candidates, opts.Quality)
 
-	// (i) Follow iframe / embedUrl fallback if no direct stream was found on the outer page (yt-dlp GenericIE embed fallback)
+	// (i) Follow iframe / embedUrl fallback if no direct stream was found on the outer page
 	if streamURL == "" {
 		if embedFallbackURL == "" {
 			for _, im := range reGenericIframeSrc.FindAllStringSubmatch(bodyStr, -1) {
@@ -299,7 +462,7 @@ func (g *GenericExtractor) extractWithRedirectDepth(ctx context.Context, client 
 						return res, nil
 					}
 				}
-				res, exErr := g.extractWithRedirectDepth(ctx, client, nextURL, opts, depth+1)
+				res, exErr := g.extractWithRedirectDepth(ctx, client, nextURL, opts, urlStr, depth+1)
 				if exErr == nil && res != nil {
 					if res.Video != nil && videoTitle != "" && videoTitle != "video" && (res.Video.Title == "" || res.Video.Title == "video" || strings.EqualFold(res.Video.Title, "Embed Player")) {
 						res.Video.Title = common.SanitizeFilename(videoTitle)
@@ -311,19 +474,31 @@ func (g *GenericExtractor) extractWithRedirectDepth(ctx context.Context, client 
 		return nil, fmt.Errorf("generic extractor found no playable video or stream on %s", urlStr)
 	}
 
-	// Resolve relative or protocol-relative stream URLs
 	resolvedStreamURL, err := common.ResolveURL(targetURL, streamURL)
 	if err == nil {
 		streamURL = resolvedStreamURL.String()
 	}
 
+	thumbURL := jsonLDThumb
+	if thumbURL != "" {
+		if resolved, err := common.ResolveURL(targetURL, thumbURL); err == nil {
+			thumbURL = resolved.String()
+		} else {
+			thumbURL = ""
+		}
+	}
+	if thumbURL == "" {
+		thumbURL = extractThumbnailFromHTML(bodyStr, targetURL)
+	}
+
 	return &Result{
 		Type: ResultTypeVideo,
 		Video: &VideoResult{
-			Title:     common.SanitizeFilename(videoTitle),
-			PageURL:   urlStr,
-			StreamURL: streamURL,
-			Referer:   urlStr,
+			Title:        common.SanitizeFilename(videoTitle),
+			PageURL:      urlStr,
+			StreamURL:    streamURL,
+			ThumbnailURL: thumbURL,
+			Referer:      urlStr,
 		},
 	}, nil
 }
@@ -822,7 +997,7 @@ func extractPlayerjsFormats(webpage string) []FormatCandidate {
 			}
 			continue
 		}
-		for _, part := range strings.Split(fileSpec, ",") {
+		for part := range strings.SplitSeq(fileSpec, ",") {
 			part = strings.TrimSpace(part)
 			if isPlayableCandidateURL(part) {
 				out = append(out, FormatCandidate{
@@ -874,7 +1049,7 @@ func kvsGetLicenseToken(licenseCode string) []int {
 	token := make([]int, 0, len(modStr)*4)
 	for _, c := range modStr {
 		current := int(c - '0')
-		for offset := 0; offset < 4; offset++ {
+		for offset := range 4 {
 			pos := len(token)/4 + offset
 			if pos < len(licenseValues) {
 				token = append(token, (licenseValues[pos]+current)%10)

@@ -126,8 +126,8 @@ func (p *ProstoPornoExtractor) isAlbumListingPath(path string) bool {
 	if path == "albums" || path == "main-albums" {
 		return true
 	}
-	if strings.HasPrefix(path, "albums/") {
-		sub := strings.TrimPrefix(path, "albums/")
+	if after, ok := strings.CutPrefix(path, "albums/"); ok {
+		sub := after
 		switch sub {
 		case "top-rated", "most-popular", "private", "categories":
 			return true
@@ -311,10 +311,11 @@ func (p *ProstoPornoExtractor) extractVideo(ctx context.Context, client *http.Cl
 	return &Result{
 		Type: ResultTypeVideo,
 		Video: &VideoResult{
-			Title:     title,
-			PageURL:   targetURL.String(),
-			StreamURL: streamURL,
-			Referer:   targetURL.String(),
+			Title:        title,
+			PageURL:      targetURL.String(),
+			StreamURL:    streamURL,
+			ThumbnailURL: extractThumbnailFromHTML(bodyStr, targetURL),
+			Referer:      targetURL.String(),
 		},
 	}, nil
 }

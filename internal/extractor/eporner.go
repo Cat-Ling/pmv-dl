@@ -39,9 +39,9 @@ type epornerXHRSourceItem struct {
 }
 
 type epornerXHRResponse struct {
-	Available bool                                     `json:"available"`
-	Message   string                                   `json:"message"`
-	Title     string                                   `json:"title"`
+	Available bool                                       `json:"available"`
+	Message   string                                     `json:"message"`
+	Title     string                                     `json:"title"`
 	Sources   map[string]map[string]epornerXHRSourceItem `json:"sources"`
 }
 
@@ -151,10 +151,11 @@ func (e *EpornerExtractor) extractVideo(ctx context.Context, client *http.Client
 	return &Result{
 		Type: ResultTypeVideo,
 		Video: &VideoResult{
-			Title:     common.SanitizeFilename(title),
-			PageURL:   targetURL.String(),
-			StreamURL: streamURL,
-			Referer:   targetURL.String(),
+			Title:        common.SanitizeFilename(title),
+			PageURL:      targetURL.String(),
+			StreamURL:    streamURL,
+			ThumbnailURL: extractThumbnailFromHTML(bodyStr, targetURL),
+			Referer:      targetURL.String(),
 		},
 	}, nil
 }

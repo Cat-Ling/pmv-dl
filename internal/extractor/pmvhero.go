@@ -15,15 +15,15 @@ import (
 )
 
 var (
-	rePMVHeroMasterM3u8  = regexp.MustCompile(`https?://[^"'\s\\<>]*master\.m3u8(?:\?[^"'\s\\<>]*)?`)
-	rePMVHeroJSONLD      = regexp.MustCompile(`(?is)<script[^>]*type=["']application/ld\+json["'][^>]*>(.*?)</script>`)
-	rePMVHeroTitle       = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
-	rePMVHeroH1          = regexp.MustCompile(`(?is)<h1[^>]*>(.*?)</h1>`)
-	rePMVHeroSiteSuffix  = regexp.MustCompile(`(?i)\s*[-|]\s*PMV\s*Hero\s*$`)
-	rePMVHeroHTMLTags    = regexp.MustCompile(`<[^>]*>`)
-	rePMVHeroVideoLink   = regexp.MustCompile(`/video/([0-9a-fA-F-]+)`)
-	rePMVHeroContentURL  = regexp.MustCompile(`"contentUrl"\s*:\s*"([^"]+)"`)
-	rePMVHeroName        = regexp.MustCompile(`"name"\s*:\s*"([^"]+)"`)
+	rePMVHeroMasterM3u8 = regexp.MustCompile(`https?://[^"'\s\\<>]*master\.m3u8(?:\?[^"'\s\\<>]*)?`)
+	rePMVHeroJSONLD     = regexp.MustCompile(`(?is)<script[^>]*type=["']application/ld\+json["'][^>]*>(.*?)</script>`)
+	rePMVHeroTitle      = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	rePMVHeroH1         = regexp.MustCompile(`(?is)<h1[^>]*>(.*?)</h1>`)
+	rePMVHeroSiteSuffix = regexp.MustCompile(`(?i)\s*[-|]\s*PMV\s*Hero\s*$`)
+	rePMVHeroHTMLTags   = regexp.MustCompile(`<[^>]*>`)
+	rePMVHeroVideoLink  = regexp.MustCompile(`/video/([0-9a-fA-F-]+)`)
+	rePMVHeroContentURL = regexp.MustCompile(`"contentUrl"\s*:\s*"([^"]+)"`)
+	rePMVHeroName       = regexp.MustCompile(`"name"\s*:\s*"([^"]+)"`)
 )
 
 type PMVHeroExtractor struct{}
@@ -78,7 +78,7 @@ func (p *PMVHeroExtractor) extractVideo(ctx context.Context, client *http.Client
 		if !strings.Contains(jsonText, "VideoObject") {
 			continue
 		}
-		var parsed map[string]interface{}
+		var parsed map[string]any
 		if err := json.Unmarshal([]byte(jsonText), &parsed); err == nil {
 			if name, ok := parsed["name"].(string); ok && strings.TrimSpace(name) != "" {
 				videoTitle = strings.TrimSpace(name)
@@ -146,10 +146,11 @@ func (p *PMVHeroExtractor) extractVideo(ctx context.Context, client *http.Client
 	return &Result{
 		Type: ResultTypeVideo,
 		Video: &VideoResult{
-			Title:     common.SanitizeFilename(videoTitle),
-			PageURL:   pageURL,
-			StreamURL: streamURL,
-			Referer:   targetURL.String(),
+			Title:        common.SanitizeFilename(videoTitle),
+			PageURL:      pageURL,
+			StreamURL:    streamURL,
+			ThumbnailURL: extractThumbnailFromHTML(bodyStr, targetURL),
+			Referer:      targetURL.String(),
 		},
 	}, nil
 }

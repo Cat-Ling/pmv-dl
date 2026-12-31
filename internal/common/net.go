@@ -159,6 +159,10 @@ func ShouldRetryStatus(code int) bool {
 }
 
 func FetchBytesWithRetry(ctx context.Context, client *http.Client, targetURL, referer string, maxBytes int64, timeout time.Duration) ([]byte, *url.URL, error) {
+	return FetchBytesWithHeadersRetry(ctx, client, targetURL, referer, nil, maxBytes, timeout)
+}
+
+func FetchBytesWithHeadersRetry(ctx context.Context, client *http.Client, targetURL, referer string, headers map[string]string, maxBytes int64, timeout time.Duration) ([]byte, *url.URL, error) {
 	waitTime := 2 * time.Second
 	var lastErr error
 
@@ -188,8 +192,23 @@ func FetchBytesWithRetry(ctx context.Context, client *http.Client, targetURL, re
 		req.Header.Set("Sec-Ch-Ua-Mobile", "?0")
 		req.Header.Set("Sec-Ch-Ua-Platform", `"Windows"`)
 		req.Header.Set("Upgrade-Insecure-Requests", "1")
-		if referer != "" {
+		if referer != "" && !strings.ContainsAny(referer, "\r\n") {
 			req.Header.Set("Referer", referer)
+			if !hasHeaderCaseInsensitive(headers, "Origin") {
+				if origin := OriginFromURL(referer); origin != "" {
+					req.Header.Set("Origin", origin)
+				}
+			}
+		}
+		for k, v := range headers {
+			if strings.TrimSpace(k) == "" || strings.ContainsAny(k, "\r\n") || strings.ContainsAny(v, "\r\n") {
+				continue
+			}
+			if v == "" {
+				req.Header.Del(k)
+			} else {
+				req.Header.Set(k, v)
+			}
 		}
 
 		resp, err := client.Do(req)
@@ -228,4 +247,112 @@ func FetchBytesWithRetry(ctx context.Context, client *http.Client, targetURL, re
 	}
 
 	return nil, nil, lastErr
+}
+
+// RemoteProbe holds metadata returned by HEAD or Range bytes=0-0 probing.
+type RemoteProbe struct {
+	FinalURL            *url.URL
+	TotalSize           int64
+	ContentType         string
+	DispositionFilename string
+	Resumable           bool
+}
+
+// ProbeRemoteFile probes targetURL using HEAD and falls back to GET Range: bytes=0-0
+// when HEAD fails or omits Content-Length.
+func ProbeRemoteFile(ctx context.Context, client *http.Client, targetURL *url.URL, referer string, headers map[string]string) (RemoteProbe, error) {
+	if client == nil || targetURL == nil {
+		return RemoteProbe{}, errors.New("probe requires non-nil client and URL")
+	}
+
+	var headFallback *RemoteProbe
+	var lastErr error
+
+	for _, method := range []string{http.MethodHead, http.MethodGet} {
+		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		req, err := http.NewRequestWithContext(reqCtx, method, targetURL.String(), nil)
+		if err != nil {
+			cancel()
+			return RemoteProbe{}, err
+		}
+		req.Header.Set("User-Agent", UserAgent)
+		req.Header.Set("Accept-Encoding", "identity")
+		if referer != "" && !strings.ContainsAny(referer, "\r\n") {
+			req.Header.Set("Referer", referer)
+			if !hasHeaderCaseInsensitive(headers, "Origin") {
+				if origin := OriginFromURL(referer); origin != "" {
+					req.Header.Set("Origin", origin)
+				}
+			}
+		}
+		for k, v := range headers {
+			if strings.TrimSpace(k) == "" || strings.ContainsAny(k, "\r\n") || strings.ContainsAny(v, "\r\n") {
+				continue
+			}
+			if v == "" {
+				req.Header.Del(k)
+			} else {
+				req.Header.Set(k, v)
+			}
+		}
+		if method == http.MethodGet {
+			req.Header.Set("Range", "bytes=0-0")
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		resp.Body.Close()
+		cancel()
+
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			lastErr = fmt.Errorf("HTTP %s", resp.Status)
+			continue
+		}
+
+		probe := RemoteProbe{
+			FinalURL:            resp.Request.URL,
+			ContentType:         resp.Header.Get("Content-Type"),
+			DispositionFilename: DispositionFilename(resp.Header),
+		}
+		if resp.StatusCode == http.StatusPartialContent {
+			probe.Resumable = true
+			if cr := resp.Header.Get("Content-Range"); cr != "" {
+				if _, after, ok := strings.Cut(cr, "/"); ok {
+					// Use the last "/" in case Content-Range ever contains extra slashes.
+					if idx := strings.LastIndexByte(cr, '/'); idx != -1 {
+						after = strings.TrimSpace(cr[idx+1:])
+					}
+					if sz, perr := strconv.ParseInt(after, 10, 64); perr == nil && sz > 0 {
+						probe.TotalSize = sz
+					}
+				}
+			}
+		} else {
+			if resp.ContentLength > 0 {
+				probe.TotalSize = resp.ContentLength
+			}
+			if strings.Contains(strings.ToLower(resp.Header.Get("Accept-Ranges")), "bytes") {
+				probe.Resumable = true
+			}
+		}
+
+		if method == http.MethodHead && probe.TotalSize <= 0 {
+			pCopy := probe
+			headFallback = &pCopy
+			continue
+		}
+		if probe.TotalSize <= 0 && headFallback != nil {
+			return *headFallback, nil
+		}
+		return probe, nil
+	}
+
+	if headFallback != nil {
+		return *headFallback, nil
+	}
+	return RemoteProbe{}, lastErr
 }

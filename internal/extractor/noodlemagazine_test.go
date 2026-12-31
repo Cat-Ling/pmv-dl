@@ -3,6 +3,7 @@ package extractor
 import (
 	"context"
 	"net/url"
+	"os"
 	"testing"
 	"time"
 
@@ -141,6 +142,9 @@ window.playlist = {"sources": [{"file": "https://cdn.pvvstream.pro/videos/sample
 }
 
 func TestMat6tubeLiveExtraction(t *testing.T) {
+	if os.Getenv("PMVDL_LIVE_TESTS") != "1" {
+		t.Skip("skipping live network test; set PMVDL_LIVE_TESTS=1 to run")
+	}
 	client, err := common.NewHTTPClient()
 	if err != nil {
 		t.Fatalf("failed to create client: %v", err)

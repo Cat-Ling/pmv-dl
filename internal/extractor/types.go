@@ -2,12 +2,48 @@ package extractor
 
 import (
 	"context"
+	"html"
 	"net/http"
 	"net/url"
+	"regexp"
+	"strings"
 	"sync"
 
 	"pmv-dl/internal/common"
 )
+
+var (
+	reThumbOGMeta      = regexp.MustCompile(`(?is)<meta[^>]+(?:property|name)=["']og:image(?::(?:secure_url|url))?["'][^>]+content=["']([^"']+)["']`)
+	reThumbOGMetaRev   = regexp.MustCompile(`(?is)<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']og:image(?::(?:secure_url|url))?["']`)
+	reThumbTwitMeta    = regexp.MustCompile(`(?is)<meta[^>]+(?:property|name)=["']twitter:image(?::src)?["'][^>]+content=["']([^"']+)["']`)
+	reThumbTwitMetaRev = regexp.MustCompile(`(?is)<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']twitter:image(?::src)?["']`)
+	reThumbVideoPoster = regexp.MustCompile(`(?is)<video\b[^>]*\bposter=["']([^"']+)["']`)
+)
+
+func extractThumbnailFromHTML(body string, base *url.URL) string {
+	for _, re := range []*regexp.Regexp{
+		reThumbOGMeta,
+		reThumbOGMetaRev,
+		reThumbTwitMeta,
+		reThumbTwitMetaRev,
+		reThumbVideoPoster,
+	} {
+		if m := re.FindStringSubmatch(body); len(m) > 1 {
+			raw := strings.TrimSpace(html.UnescapeString(m[1]))
+			if raw == "" {
+				continue
+			}
+			if base != nil {
+				if resolved, err := common.ResolveURL(base, raw); err == nil {
+					return resolved.String()
+				}
+			} else if u, err := common.ValidateRemoteURL(raw); err == nil {
+				return u.String()
+			}
+		}
+	}
+	return ""
+}
 
 type Capability uint32
 
@@ -28,11 +64,12 @@ const (
 )
 
 type VideoResult struct {
-	Title     string
-	PageURL   string
-	StreamURL string
-	Referer   string
-	Headers   map[string]string
+	Title        string
+	PageURL      string
+	StreamURL    string
+	ThumbnailURL string
+	Referer      string
+	Headers      map[string]string
 }
 
 type ImageResult struct {
@@ -44,11 +81,12 @@ type ImageResult struct {
 }
 
 type PlaylistEntry struct {
-	Type      ResultType
-	Title     string
-	URL       string
-	ImageURLs []string
-	StreamURL string
+	Type         ResultType
+	Title        string
+	URL          string
+	ThumbnailURL string
+	ImageURLs    []string
+	StreamURL    string
 }
 
 type PlaylistResult struct {

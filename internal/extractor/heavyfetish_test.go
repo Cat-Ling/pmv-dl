@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 
@@ -161,6 +162,9 @@ func TestHeavyFetishBunnyShieldDetection(t *testing.T) {
 }
 
 func TestHeavyFetishLiveWithBrowserCookies(t *testing.T) {
+	if os.Getenv("PMVDL_LIVE_TESTS") != "1" {
+		t.Skip("skipping live network test; set PMVDL_LIVE_TESTS=1 to run")
+	}
 	client, err := common.NewHTTPClient()
 	if err != nil {
 		t.Fatal(err)

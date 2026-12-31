@@ -1,10 +1,17 @@
 package common
 
 import (
+	"errors"
 	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"unicode"
 	"unicode/utf8"
 )
@@ -83,10 +90,7 @@ func FormatProgressBar(percent float64, length int) string {
 	if percent < 0 {
 		percent = 0
 	}
-	filled := int((percent / 100.0) * float64(length))
-	if filled > length {
-		filled = length
-	}
+	filled := min(int((percent/100.0)*float64(length)), length)
 	return strings.Repeat("█", filled) + strings.Repeat("░", length-filled)
 }
 
@@ -95,10 +99,7 @@ func ParsePlaylistIndices(spec string, total int, startFlag int, endFlag int) ma
 	selected := make(map[int]bool)
 
 	if strings.TrimSpace(spec) == "" {
-		s := startFlag
-		if s < 1 {
-			s = 1
-		}
+		s := max(startFlag, 1)
 		e := total
 		if endFlag > 0 && endFlag < total {
 			e = endFlag
@@ -109,8 +110,8 @@ func ParsePlaylistIndices(spec string, total int, startFlag int, endFlag int) ma
 		return selected
 	}
 
-	parts := strings.Split(spec, ",")
-	for _, p := range parts {
+	parts := strings.SplitSeq(spec, ",")
+	for p := range parts {
 		p = strings.TrimSpace(p)
 		if p == "" {
 			continue
@@ -168,4 +169,173 @@ func ParsePlaylistIndices(spec string, total int, startFlag int, endFlag int) ma
 	}
 
 	return selected
+}
+
+// SplitShellArgs splits a command-line argument string respecting single quotes,
+// double quotes, and backslash escapes. Returns an error on unclosed quotes.
+func SplitShellArgs(s string) ([]string, error) {
+	var args []string
+	var cur strings.Builder
+	inToken := false
+	inSingle := false
+	inDouble := false
+	escaped := false
+
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			cur.WriteByte(c)
+			inToken = true
+			escaped = false
+			continue
+		}
+		if c == '\\' && !inSingle {
+			if inDouble && i+1 < len(s) {
+				next := s[i+1]
+				if next != '"' && next != '\\' && next != '$' && next != '`' {
+					cur.WriteByte(c)
+					inToken = true
+					continue
+				}
+			}
+			escaped = true
+			inToken = true
+			continue
+		}
+		if c == '\'' && !inDouble {
+			inSingle = !inSingle
+			inToken = true
+			continue
+		}
+		if c == '"' && !inSingle {
+			inDouble = !inDouble
+			inToken = true
+			continue
+		}
+		if !inSingle && !inDouble && (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+			if inToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+			continue
+		}
+		cur.WriteByte(c)
+		inToken = true
+	}
+
+	if escaped {
+		return nil, fmt.Errorf("trailing backslash in arguments %q", s)
+	}
+	if inSingle || inDouble {
+		return nil, fmt.Errorf("unclosed quote in arguments %q", s)
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args, nil
+}
+
+// FindExecutable locates an executable using an optional custom file or directory path,
+// falling back to PATH lookup. Adds .exe on Windows when searching directories.
+func FindExecutable(name, customPath string) (string, error) {
+	binName := name
+	if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(binName), ".exe") {
+		binName += ".exe"
+	}
+
+	if customPath != "" {
+		if fi, err := os.Stat(customPath); err == nil {
+			if !fi.IsDir() {
+				return customPath, nil
+			}
+			for _, candidate := range []string{filepath.Join(customPath, binName), filepath.Join(customPath, name)} {
+				if cfi, cerr := os.Stat(candidate); cerr == nil && !cfi.IsDir() {
+					return candidate, nil
+				}
+			}
+		}
+	}
+
+	path, err := exec.LookPath(name)
+	if err != nil {
+		return "", fmt.Errorf("%w: %s executable not found in PATH: %v", ErrMissingDependency, name, err)
+	}
+	return path, nil
+}
+
+// SafeReplaceFile atomically replaces dst with src, falling back to a same-directory
+// copy+sync+rename when src and dst live on different filesystems (EXDEV).
+func SafeReplaceFile(src, dst string) error {
+	err := os.Rename(src, dst)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, syscall.EXDEV) {
+		return err
+	}
+
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(dst)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+
+	_, copyErr := io.Copy(tmp, in)
+	syncErr := tmp.Sync()
+	closeErr := tmp.Close()
+	if copyErr != nil || syncErr != nil || closeErr != nil {
+		_ = os.Remove(tmpPath)
+		if copyErr != nil {
+			return copyErr
+		}
+		if syncErr != nil {
+			return syncErr
+		}
+		return closeErr
+	}
+
+	if err := os.Rename(tmpPath, dst); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	_ = os.Remove(src)
+	return nil
+}
+
+// IsTerminal reports whether f is connected to a character device (TTY).
+func IsTerminal(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
+}
+
+// AllowProgressANSI reports whether ANSI carriage-return progress updates should be emitted to f.
+func AllowProgressANSI(f *os.File) bool {
+	if !IsTerminal(f) {
+		return false
+	}
+	if _, ok := os.LookupEnv("NO_COLOR"); ok {
+		return false
+	}
+	if strings.EqualFold(os.Getenv("TERM"), "dumb") {
+		return false
+	}
+	return true
 }

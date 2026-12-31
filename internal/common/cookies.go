@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/hmac"
+	"crypto/pbkdf2"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
@@ -196,8 +196,8 @@ func LoadCookiesIntoJar(jar http.CookieJar, raw string, targetURL *url.URL) erro
 	}
 
 	now := time.Now().UTC()
-	lines := strings.Split(raw, "\n")
-	for _, line := range lines {
+	lines := strings.SplitSeq(raw, "\n")
+	for line := range lines {
 		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
 		if line == "" {
 			continue
@@ -248,8 +248,8 @@ func LoadCookiesIntoJar(jar http.CookieJar, raw string, targetURL *url.URL) erro
 		if targetURL == nil {
 			continue
 		}
-		subparts := strings.Split(line, ";")
-		for _, sp := range subparts {
+		subparts := strings.SplitSeq(line, ";")
+		for sp := range subparts {
 			sp = strings.TrimSpace(sp)
 			if idx := strings.Index(sp, "="); idx > 0 {
 				c := &http.Cookie{
@@ -561,7 +561,7 @@ func extractFirefoxCookies(jar http.CookieJar, spec BrowserSpec, targetURL *url.
 	}
 
 	now := time.Now().UTC()
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		line = strings.TrimSuffix(line, "\r")
 		if line == "" {
 			continue
@@ -591,8 +591,8 @@ func extractFirefoxCookies(jar http.CookieJar, spec BrowserSpec, targetURL *url.
 			HttpOnly: isHTTPOnly,
 			Expires:  expTime,
 		}
-		if strings.HasPrefix(host, ".") {
-			c.Domain = strings.TrimPrefix(host, ".")
+		if after, ok := strings.CutPrefix(host, "."); ok {
+			c.Domain = after
 		}
 		setIsolatedCookie(jar, c, host, targetURL)
 	}
@@ -651,7 +651,7 @@ func extractChromiumCookies(jar http.CookieJar, spec BrowserSpec, targetURL *url
 	encryptedRows := 0
 	decryptedRows := 0
 
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		line = strings.TrimSuffix(line, "\r")
 		if line == "" {
 			continue
@@ -704,8 +704,8 @@ func extractChromiumCookies(jar http.CookieJar, spec BrowserSpec, targetURL *url
 			HttpOnly: isHTTPOnly,
 			Expires:  expTime,
 		}
-		if strings.HasPrefix(hostKey, ".") {
-			c.Domain = strings.TrimPrefix(hostKey, ".")
+		if after, ok := strings.CutPrefix(hostKey, "."); ok {
+			c.Domain = after
 		}
 		setIsolatedCookie(jar, c, hostKey, targetURL)
 	}
@@ -722,36 +722,11 @@ func extractChromiumCookies(jar http.CookieJar, spec BrowserSpec, targetURL *url
 
 // PBKDF2SHA1 derives a key of keyLen bytes using PBKDF2-HMAC-SHA1 (RFC 2898).
 func PBKDF2SHA1(password, salt []byte, iterations, keyLen int) []byte {
-	prf := hmac.New(sha1.New, password)
-	hashLen := prf.Size()
-	numBlocks := (keyLen + hashLen - 1) / hashLen
-	dk := make([]byte, 0, numBlocks*hashLen)
-	u := make([]byte, hashLen)
-	t := make([]byte, hashLen)
-	blockBytes := make([]byte, 4)
-
-	for block := 1; block <= numBlocks; block++ {
-		prf.Reset()
-		prf.Write(salt)
-		blockBytes[0] = byte(block >> 24)
-		blockBytes[1] = byte(block >> 16)
-		blockBytes[2] = byte(block >> 8)
-		blockBytes[3] = byte(block)
-		prf.Write(blockBytes)
-		u = prf.Sum(u[:0])
-		copy(t, u)
-
-		for i := 2; i <= iterations; i++ {
-			prf.Reset()
-			prf.Write(u)
-			u = prf.Sum(u[:0])
-			for j := range u {
-				t[j] ^= u[j]
-			}
-		}
-		dk = append(dk, t...)
+	dk, err := pbkdf2.Key(sha1.New, string(password), salt, iterations, keyLen)
+	if err != nil {
+		return nil
 	}
-	return dk[:keyLen]
+	return dk
 }
 
 func deriveChromiumKeys(keyringName string) [][]byte {
@@ -971,12 +946,23 @@ func (t *scopedHeaderTransport) RoundTrip(req *http.Request) (*http.Response, er
 		}
 		cloned.Header.Set(h.name, h.value)
 	}
+	// Fix Sec-Fetch-Site: none contradiction when a Referer or Origin is present.
+	if ref := cloned.Header.Get("Referer"); ref != "" || cloned.Header.Get("Origin") != "" {
+		if strings.EqualFold(cloned.Header.Get("Sec-Fetch-Site"), "none") {
+			refForSite := ref
+			if refForSite == "" {
+				refForSite = cloned.Header.Get("Origin")
+			}
+			cloned.Header.Set("Sec-Fetch-Site", ComputeSecFetchSite(cloned.URL, refForSite))
+		}
+		cloned.Header.Del("Sec-Fetch-Storage-Access")
+	}
 	return base.RoundTrip(cloned)
 }
 
 var (
-	reMajorVer   = regexp.MustCompile(`(\d+)\.\d+`)
-	reFFCompat   = regexp.MustCompile(`(?m)^LastVersion=(\d+)\.`)
+	reMajorVer = regexp.MustCompile(`(\d+)\.\d+`)
+	reFFCompat = regexp.MustCompile(`(?m)^LastVersion=(\d+)\.`)
 )
 
 func detectBrowserClientHeaders(specStr string) []scopedHeaderEntry {
@@ -1107,6 +1093,60 @@ func detectBrowserClientHeaders(specStr string) []scopedHeaderEntry {
 	}
 }
 
+func setHeaderCaseInsensitive(dst map[string]string, name, val string) {
+	for k := range dst {
+		if strings.EqualFold(k, name) {
+			delete(dst, k)
+		}
+	}
+	if val != "" {
+		dst[name] = val
+	}
+}
+
+func hasHeaderCaseInsensitive(m map[string]string, name string) bool {
+	for k := range m {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// ExportRequestHeaders merges default User-Agent, scoped client headers (respecting origin scoping),
+// extra per-video headers, Referer, Origin, and domain-scoped Cookies for external downloaders.
+func ExportRequestHeaders(client *http.Client, targetURL *url.URL, referer string, extraHeaders map[string]string) map[string]string {
+	merged := make(map[string]string)
+
+	if client != nil && targetURL != nil {
+		if tr, ok := client.Transport.(*scopedHeaderTransport); ok && tr != nil {
+			sameOrigin := tr.targetURL != nil &&
+				SameRegistrableDomain(targetURL.Hostname(), tr.targetURL.Hostname()) &&
+				!(strings.EqualFold(tr.targetURL.Scheme, "https") && strings.EqualFold(targetURL.Scheme, "http"))
+			for _, h := range tr.headers {
+				if h.sensitive && !sameOrigin {
+					continue
+				}
+				setHeaderCaseInsensitive(merged, h.name, h.value)
+			}
+		}
+	}
+
+	for k, v := range extraHeaders {
+		if strings.TrimSpace(k) == "" {
+			continue
+		}
+		setHeaderCaseInsensitive(merged, k, v)
+	}
+
+	var cookieHdr string
+	if client != nil && client.Jar != nil && targetURL != nil {
+		cookieHdr = CookieHeaderForURL(client.Jar, targetURL)
+	}
+
+	return BuildBrowserRequestHeaders(targetURL, merged, referer, cookieHdr)
+}
+
 // ApplyOptionsToClient loads cookies from browser, Netscape/raw cookie flags, and custom headers
 // into client while enforcing domain scoping and GHSA-v8mc-9377-rwjj mitigation for Cookie headers.
 func ApplyOptionsToClient(client *http.Client, opts DownloadOptions, targetURL *url.URL) error {
@@ -1132,6 +1172,9 @@ func ApplyOptionsToClient(client *http.Client, opts DownloadOptions, targetURL *
 	for _, rawHdr := range opts.Headers {
 		idx := strings.Index(rawHdr, ":")
 		if idx <= 0 {
+			if firstErr == nil && strings.TrimSpace(rawHdr) != "" {
+				firstErr = fmt.Errorf("invalid header %q: expected 'Name: Value'", rawHdr)
+			}
 			continue
 		}
 		name := strings.TrimSpace(rawHdr[:idx])

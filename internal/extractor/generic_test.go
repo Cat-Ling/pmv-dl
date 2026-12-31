@@ -3,7 +3,9 @@ package extractor
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +14,9 @@ import (
 )
 
 func TestGenericExtractorLive(t *testing.T) {
+	if os.Getenv("PMVDL_LIVE_TESTS") != "1" {
+		t.Skip("skipping live network test; set PMVDL_LIVE_TESTS=1 to run")
+	}
 	client := &http.Client{Timeout: 15 * time.Second}
 	gen := &GenericExtractor{}
 	opts := common.DownloadOptions{}
@@ -123,6 +128,9 @@ func TestGenericTitlePreservesApostrophesInMetaTags(t *testing.T) {
 }
 
 func TestGenericPXPFarmMultiQualityLive(t *testing.T) {
+	if os.Getenv("PMVDL_LIVE_TESTS") != "1" {
+		t.Skip("skipping live network test; set PMVDL_LIVE_TESTS=1 to run")
+	}
 	client := &http.Client{Timeout: 15 * time.Second}
 	gen := &GenericExtractor{}
 	u, _ := url.Parse("https://pxp.farm/videos/15908416856")
@@ -147,4 +155,74 @@ func TestGenericPXPFarmMultiQualityLive(t *testing.T) {
 			t.Errorf("Quality %q -> StreamURL = %q, want substring %q", tc.quality, res.Video.StreamURL, tc.wantSubstr)
 		}
 	}
+}
+
+func TestGenericOfflineStreamingAndJSONLD(t *testing.T) {
+	gen := &GenericExtractor{}
+
+	t.Run("extensionless direct video does not buffer full body", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "video/mp4")
+			w.Header().Set("Content-Disposition", `inline; filename="Big Clip.mp4"`)
+			w.Header().Set("Content-Length", "50000000")
+			_, _ = w.Write([]byte("fake-mp4-header"))
+		}))
+		defer srv.Close()
+
+		u, _ := url.Parse(srv.URL + "/download")
+		res, err := gen.Extract(t.Context(), srv.Client(), u, common.DownloadOptions{})
+		if err != nil {
+			t.Fatalf("Extract failed: %v", err)
+		}
+		if res.Video == nil || res.Video.Title != "Big Clip" || res.Video.StreamURL != u.String() {
+			t.Fatalf("unexpected video result: %+v", res.Video)
+		}
+	})
+
+	t.Run("iframe embed receives parent Referer", func(t *testing.T) {
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/watch":
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte(`<html><head><title>Outer Title</title></head><body><iframe src="/embed/player"></iframe></body></html>`))
+			case "/embed/player":
+				if r.Header.Get("Referer") != srv.URL+"/watch" {
+					http.Error(w, "missing referer", http.StatusForbidden)
+					return
+				}
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte(`<html><head><title>Embed Player</title></head><body><video src="https://cdn.example.com/ok.mp4"></video></body></html>`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		u, _ := url.Parse(srv.URL + "/watch")
+		res, err := gen.Extract(t.Context(), srv.Client(), u, common.DownloadOptions{})
+		if err != nil {
+			t.Fatalf("Extract iframe failed: %v", err)
+		}
+		if res.Video == nil || res.Video.StreamURL != "https://cdn.example.com/ok.mp4" || res.Video.Title != "Outer Title" {
+			t.Fatalf("unexpected result: %+v", res.Video)
+		}
+	})
+
+	t.Run("JSON-LD graph array with thumbnailUrl", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><script type="application/ld+json">{"@graph":[{"@type":"VideoObject","name":"Graph Clip","contentUrl":"https://cdn.example.com/graph.mp4","thumbnailUrl":["https://cdn.example.com/thumb.jpg"]}]}</script></head><body></body></html>`))
+		}))
+		defer srv.Close()
+
+		u, _ := url.Parse(srv.URL + "/video")
+		res, err := gen.Extract(t.Context(), srv.Client(), u, common.DownloadOptions{})
+		if err != nil {
+			t.Fatalf("Extract JSON-LD graph failed: %v", err)
+		}
+		if res.Video == nil || res.Video.StreamURL != "https://cdn.example.com/graph.mp4" || res.Video.ThumbnailURL != "https://cdn.example.com/thumb.jpg" || res.Video.Title != "Graph Clip" {
+			t.Fatalf("unexpected result: %+v", res.Video)
+		}
+	})
 }

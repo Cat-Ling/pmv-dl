@@ -94,21 +94,25 @@ func (f *FapTapExtractor) extractVideo(ctx context.Context, client *http.Client,
 	}
 
 	// If streamURL not found from HTML, query the FapTap API
+	var thumbURL string
 	if streamURL == "" && videoID != "" && videoID != "." && videoID != "/" {
 		apiURL := fmt.Sprintf("https://faptap.net/api/videos/%s", videoID)
 		apiBytes, _, apiErr := common.FetchBytesWithRetry(ctx, client, apiURL, pageURL, 2<<20, common.DefaultTimeout)
 		if apiErr == nil {
 			var resp struct {
 				Data struct {
-					Name                 string `json:"name"`
-					StreamURLSelfhosted  string `json:"stream_url_selfhosted"`
-					ThumbnailURL         string `json:"thumbnail_url"`
-					StreamURL            string `json:"stream_url"`
+					Name                string `json:"name"`
+					StreamURLSelfhosted string `json:"stream_url_selfhosted"`
+					ThumbnailURL        string `json:"thumbnail_url"`
+					StreamURL           string `json:"stream_url"`
 				} `json:"data"`
 			}
 			if err := json.Unmarshal(apiBytes, &resp); err == nil {
 				if videoTitle == "" && resp.Data.Name != "" {
 					videoTitle = resp.Data.Name
+				}
+				if resp.Data.ThumbnailURL != "" {
+					thumbURL = resp.Data.ThumbnailURL
 				}
 				if resp.Data.StreamURLSelfhosted != "" {
 					bunnyHost := "vz-3d77bc0a-a87.b-cdn.net"
@@ -125,6 +129,10 @@ func (f *FapTapExtractor) extractVideo(ctx context.Context, client *http.Client,
 		}
 	}
 
+	if thumbURL == "" {
+		thumbURL = extractThumbnailFromHTML(bodyStr, targetURL)
+	}
+
 	if streamURL == "" {
 		return nil, fmt.Errorf("no stream URL found for faptap video %s", targetURL.String())
 	}
@@ -136,10 +144,11 @@ func (f *FapTapExtractor) extractVideo(ctx context.Context, client *http.Client,
 	return &Result{
 		Type: ResultTypeVideo,
 		Video: &VideoResult{
-			Title:     common.SanitizeFilename(videoTitle),
-			PageURL:   pageURL,
-			StreamURL: streamURL,
-			Referer:   pageURL,
+			Title:        common.SanitizeFilename(videoTitle),
+			PageURL:      pageURL,
+			StreamURL:    streamURL,
+			ThumbnailURL: thumbURL,
+			Referer:      pageURL,
 		},
 	}, nil
 }

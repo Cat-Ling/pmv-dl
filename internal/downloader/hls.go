@@ -23,10 +23,7 @@ var (
 )
 
 func DecodeMediaPlaylist(data []byte) (*m3u8.MediaPlaylist, error) {
-	segCount := uint(bytes.Count(data, []byte("#EXTINF"))) + 16
-	if segCount < 1024 {
-		segCount = 1024
-	}
+	segCount := max(uint(bytes.Count(data, []byte("#EXTINF")))+16, 1024)
 	pl, err := m3u8.NewMediaPlaylist(segCount, segCount)
 	if err != nil {
 		return nil, err
@@ -169,24 +166,25 @@ func SelectVariant(variants []*m3u8.Variant, qualityFlag string) *m3u8.Variant {
 }
 
 func ValidateMediaPlaylistSupport(mediaPl *m3u8.MediaPlaylist, segments []*m3u8.MediaSegment) error {
+	const hint = "; use --downloader ffmpeg for encrypted, fMP4, byte-range, or live HLS streams"
 	if !mediaPl.Closed {
-		return errors.New("live or incomplete HLS playlists (missing #EXT-X-ENDLIST) are not supported")
+		return errors.New("live or incomplete HLS playlists (missing #EXT-X-ENDLIST) are not supported" + hint)
 	}
 	if mediaPl.Key != nil && mediaPl.Key.Method != "" && !strings.EqualFold(mediaPl.Key.Method, "NONE") {
-		return fmt.Errorf("encrypted HLS streams (%s) are not supported", mediaPl.Key.Method)
+		return fmt.Errorf("encrypted HLS streams (%s) are not supported%s", mediaPl.Key.Method, hint)
 	}
 	if mediaPl.Map != nil && mediaPl.Map.URI != "" {
-		return errors.New("fMP4 initialization segments (#EXT-X-MAP) are not supported")
+		return errors.New("fMP4 initialization segments (#EXT-X-MAP) are not supported" + hint)
 	}
 	for _, seg := range segments {
 		if seg.Key != nil && seg.Key.Method != "" && !strings.EqualFold(seg.Key.Method, "NONE") {
-			return fmt.Errorf("encrypted HLS segments (%s) are not supported", seg.Key.Method)
+			return fmt.Errorf("encrypted HLS segments (%s) are not supported%s", seg.Key.Method, hint)
 		}
 		if seg.Map != nil && seg.Map.URI != "" {
-			return errors.New("fMP4 initialization segments (#EXT-X-MAP) are not supported")
+			return errors.New("fMP4 initialization segments (#EXT-X-MAP) are not supported" + hint)
 		}
 		if seg.Limit > 0 {
-			return errors.New("byte-range HLS segments (#EXT-X-BYTERANGE) are not supported")
+			return errors.New("byte-range HLS segments (#EXT-X-BYTERANGE) are not supported" + hint)
 		}
 	}
 	return nil
@@ -228,7 +226,7 @@ func ValidateTSSegmentFile(path string) (int64, error) {
 	return size, nil
 }
 
-func FetchRangeSample(ctx context.Context, client *http.Client, segURL *url.URL, referer, rangeHeader string, maxBytes int) ([]byte, int64, error) {
+func FetchRangeSample(ctx context.Context, client *http.Client, segURL *url.URL, referer string, headers map[string]string, rangeHeader string, maxBytes int) ([]byte, int64, error) {
 	waitTime := time.Second
 	var lastErr error
 
@@ -252,7 +250,22 @@ func FetchRangeSample(ctx context.Context, client *http.Client, segURL *url.URL,
 			return nil, 0, err
 		}
 		req.Header.Set("User-Agent", common.UserAgent)
-		req.Header.Set("Referer", referer)
+		if referer != "" && !strings.ContainsAny(referer, "\r\n") {
+			req.Header.Set("Referer", referer)
+			if origin := common.OriginFromURL(referer); origin != "" {
+				req.Header.Set("Origin", origin)
+			}
+		}
+		for k, v := range headers {
+			if strings.TrimSpace(k) == "" || strings.ContainsAny(k, "\r\n") || strings.ContainsAny(v, "\r\n") {
+				continue
+			}
+			if v == "" {
+				req.Header.Del(k)
+			} else {
+				req.Header.Set(k, v)
+			}
+		}
 		req.Header.Set("Range", rangeHeader)
 
 		resp, err := client.Do(req)
@@ -341,7 +354,7 @@ func FileMatchesSamples(path string, headSample, tailSample []byte, minExpectedS
 	return true
 }
 
-func FindExistingMatch(ctx context.Context, client *http.Client, existingFiles []string, chunklistURL *url.URL, validSegments []*m3u8.MediaSegment, referer string) (string, error) {
+func FindExistingMatch(ctx context.Context, client *http.Client, existingFiles []string, chunklistURL *url.URL, validSegments []*m3u8.MediaSegment, referer string, headers map[string]string) (string, error) {
 	if len(existingFiles) == 0 || len(validSegments) == 0 {
 		return "", nil
 	}
@@ -351,7 +364,7 @@ func FindExistingMatch(ctx context.Context, client *http.Client, existingFiles [
 		return "", err
 	}
 
-	headSample, firstSegSize, err := FetchRangeSample(ctx, client, firstSegURL, referer, fmt.Sprintf("bytes=0-%d", common.ProbeSampleSize-1), common.ProbeSampleSize)
+	headSample, firstSegSize, err := FetchRangeSample(ctx, client, firstSegURL, referer, headers, fmt.Sprintf("bytes=0-%d", common.ProbeSampleSize-1), common.ProbeSampleSize)
 	if err != nil {
 		return "", err
 	}
@@ -364,14 +377,14 @@ func FindExistingMatch(ctx context.Context, client *http.Client, existingFiles [
 		if err != nil {
 			return "", err
 		}
-		sample, lastSegSize, err := FetchRangeSample(ctx, client, lastSegURL, referer, fmt.Sprintf("bytes=-%d", common.ProbeSampleSize), common.ProbeSampleSize)
+		sample, lastSegSize, err := FetchRangeSample(ctx, client, lastSegURL, referer, headers, fmt.Sprintf("bytes=-%d", common.ProbeSampleSize), common.ProbeSampleSize)
 		if err != nil {
 			return "", err
 		}
 		tailSample = sample
 		minExpectedSize += lastSegSize
 	} else if firstSegSize > common.ProbeSampleSize {
-		sample, _, err := FetchRangeSample(ctx, client, firstSegURL, referer, fmt.Sprintf("bytes=-%d", common.ProbeSampleSize), common.ProbeSampleSize)
+		sample, _, err := FetchRangeSample(ctx, client, firstSegURL, referer, headers, fmt.Sprintf("bytes=-%d", common.ProbeSampleSize), common.ProbeSampleSize)
 		if err != nil {
 			return "", err
 		}

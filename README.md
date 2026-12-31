@@ -1,80 +1,85 @@
 # pmv-dl
 
-A command-line media downloader written in Go supporting videos, galleries, playlists, and direct streams.
+Go CLI media downloader for videos, galleries, playlists, and direct/HLS streams.
 
-Supported services include PMVHaven, PMVClub / GoonChan, PMVHero, FapTap, PMVTube, Gig.sex, NoodleMagazine / Mat6tube, Spreee, ProstoPorno, StarWanks, Ebalovo, Ruvideos, PornHao, Eporner, HeavyFetish, Yandex Video, and generic web/HLS streams.
+Run `./pmv-dl -list-extractors` to see all supported sites (PMVHaven, PMVClub/GoonChan, PMVHero, FapTap, PMVTube, Gig.sex, NoodleMagazine/Mat6tube, Spreee, ProstoPorno, StarWanks, Ebalovo, Ruvideos, PornHao, Eporner, HeavyFetish, Yandex Video, and generic web/HLS).
 
 ## Usage
 
 ```bash
-./pmv-dl [flags] <url>
+./pmv-dl [flags] <url> [url...]
 ```
 
 ### Flags
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `-output`, `-o` | `./downloads` | Output directory, or `-` to stream to stdout |
-| `-quality` | `1080` | Target video quality (`1080`, `720`, `480`, `360`, `best`, `low`) |
-| `-threads` | `4` | Concurrent segment/image download workers (`1`–`16`) |
-| `-cookies` | `""` | Path to Netscape cookies file or raw cookie string |
-| `-cookies-from-browser` | `""` | Load cookies from browser (e.g. `chrome`, `firefox`, `brave`, `edge`, `chrome:Default`) |
-| `-add-header`, `-header` | `""` | Custom HTTP header in `Name: Value` format (repeatable) |
-| `-downloader`, `-external-downloader` | `native` | Downloader: `native`, `ffmpeg`, `aria2c`, `curl`, `wget`, or protocol map (`m3u8:native,http:aria2c`) |
-| `-downloader-args`, `-external-downloader-args` | `""` | Extra arguments for external downloaders (e.g. `ffmpeg:-loglevel warning`) |
+| `-o`, `-output` | `./downloads` | Output directory, or `-` for stdout |
+| `-q`, `-quiet` | `false` | Suppress non-error info and progress |
+| `-quality` | `1080` | `1080`, `720`, `480`, `360`, `best`, `low` |
+| `-threads` | `4` | Concurrent segment/image workers (`1-16`) |
+| `-r`, `-limit-rate` | `""` | Max rate in bytes/s (e.g. `500K`, `2M`) |
+| `-cookies` | `""` | Netscape cookies file path or raw cookie string |
+| `-cookies-from-browser` | `""` | Browser spec (e.g. `chrome`, `firefox`, `chrome:Default`) |
+| `-add-header`, `-header` | `""` | `Name: Value` HTTP header (repeatable) |
+| `-downloader`, `-external-downloader` | `native` | `native`, `ffmpeg`, `aria2c`, `curl`, `wget`, or `m3u8:native,http:aria2c` |
+| `-downloader-args`, `-external-downloader-args` | `""` | Extra downloader args, e.g. `curl:--limit-rate 500k` (repeatable) |
 | `-x`, `-extract-audio` | `false` | Extract audio only (requires `ffmpeg`) |
-| `-audio-format` | `best` | Target audio format (`best`, `mp3`, `aac`, `m4a`, `opus`, `flac`, `wav`) |
-| `-audio-quality` | `5` | FFmpeg audio quality (`0`–`9` VBR or bitrate like `192k`) |
-| `-remux-video` | `""` | Remux container without re-encoding (`mp4`, `mkv`, `mov`, `webm`, `ts`) |
-| `-recode-video` | `""` | Re-encode video (`mp4`, `mkv`, `webm`, `avi`) |
-| `-embed-metadata`, `-add-metadata` | `false` | Embed metadata into the output file |
-| `-embed-thumbnail` | `false` | Embed thumbnail as cover art (`mp4`, `mkv`) |
-| `-k`, `-keep-video` | `false` | Keep intermediate video file after post-processing |
-| `-exec` | `""` | Run a command on the downloaded file (`{}` replaced by file path) |
-| `-postprocessor-args`, `-ppa` | `""` | Extra arguments for postprocessors (e.g. `ExtractAudio:-b:a 192k`) |
-| `-ffmpeg-location` | `""` | Path to `ffmpeg` binary or containing directory |
-| `-playlist-items` | `""` | Playlist indices/ranges to download (e.g. `1,2,5-8`, `:5`, `3:`) |
-| `-playlist-start` | `1` | Playlist index to start at (1-based) |
-| `-playlist-end` | `0` | Playlist index to stop at (`0` for unlimited) |
-| `-no-playlist` | `false` | Download only the single item if URL references both item and playlist |
-| `-yes-playlist` | `false` | Download the full playlist/gallery |
+| `-audio-format` | `best` | `best`, `mp3`, `aac`, `m4a`, `opus`, `flac`, `wav` |
+| `-audio-quality` | `5` | `0-9` VBR or bitrate like `192k` |
+| `-remux-video` | `""` | Remux container: `mp4`, `mkv`, `mov`, `webm`, `ts` |
+| `-recode-video` | `""` | Re-encode video: `mp4`, `mkv`, `webm`, `avi` |
+| `-embed-metadata`, `-add-metadata` | `false` | Embed metadata tags |
+| `-embed-thumbnail` | `false` | Embed cover art (`mp4`, `m4a`, `mkv`, `mp3`, `flac`) |
+| `-k`, `-keep-video` | `false` | Keep intermediate file after post-processing |
+| `-exec` | `""` | Run command on output (`{}` is replaced by file path) |
+| `-postprocessor-args`, `-ppa` | `""` | Extra postprocessor args, e.g. `ExtractAudio:-b:a 192k` (repeatable) |
+| `-ffmpeg-location` | `""` | `ffmpeg` binary path or containing directory |
+| `-playlist-items` | `""` | Indices/ranges (e.g. `1,2,5-8`, `:5`, `3:`) |
+| `-playlist-start` | `1` | 1-based start index |
+| `-playlist-end` | `0` | 1-based end index (`0` = unlimited) |
+| `-no-playlist` | `false` | Single item only when URL references a playlist |
+| `-yes-playlist` | `false` | Full playlist/gallery (overrides `-no-playlist`) |
 | `-no-images` | `false` | Skip images in galleries |
-| `-images-only` | `false` | Download only images in galleries |
-| `-version` | `false` | Print version and exit |
+| `-images-only` | `false` | Images only in galleries |
+| `-list-extractors` | `false` | Print supported extractors and exit |
+| `-h`, `-help` | `false` | Show help and exit |
+| `-v`, `-version` | `false` | Print version and exit |
 
 ### Examples
 
 ```bash
-# Download a video at default quality (up to 1080p)
 ./pmv-dl "https://example.com/video/123"
-
-# Stream directly to stdout and play in mpv
+./pmv-dl -r 500K "https://example.com/video/123"
+./pmv-dl -downloader curl -downloader-args "curl:--limit-rate 500k" -quality 720 "https://example.com/video/123"
 ./pmv-dl -o - "https://example.com/video/123" | mpv -
-
-# Select quality, threads, and custom output directory
-./pmv-dl -quality 720 -threads 8 -o ./media "https://example.com/video/123"
-
-# Extract audio as MP3
-./pmv-dl -x --audio-format mp3 --audio-quality 192k "https://example.com/video/123"
-
-# Download specific playlist items using browser cookies
-./pmv-dl --cookies-from-browser chrome -playlist-items 1,3-5 "https://example.com/playlist/123"
+./pmv-dl -x -audio-format mp3 -audio-quality 192k "https://example.com/video/123"
+./pmv-dl -cookies-from-browser chrome -playlist-items 1,3-5 "https://example.com/playlist/123"
 ```
 
-## Building
+### Exit Codes
 
-Requires Go 1.22+.
+| Code | Meaning |
+| :--- | :--- |
+| `0` | Success |
+| `1` | Download, post-processing, or I/O error |
+| `2` | Invalid flags, rate limit, conflicting options, or missing URL |
+| `3` | Extraction failed or no extractor matched |
+| `4` | Missing external binary (`ffmpeg`, `curl`, `wget`, `aria2c`) |
+| `5` | Batch or playlist finished with partial failures |
+| `130` | Interrupted (`SIGINT` / `SIGTERM`) |
+
+## Build & Releases
+
+Requires Go 1.26+.
 
 ```bash
-./build.sh
+./build.sh        # local build (version from git tag/commit)
+./build.sh --all  # all release binaries + SHA256SUMS.txt in ./dist/
 ```
 
-Or build directly:
-
-```bash
-CGO_ENABLED=0 go build -ldflags="-s -w" -trimpath -o pmv-dl main.go
-```
+Versions come from git tags rather than source constants. Pushes to `main` update the rolling `nightly` pre-release; pushing a `v*` tag or dispatching with `bump` (`patch`, `minor`, `major`) publishes a versioned release.
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+[MIT](LICENSE)

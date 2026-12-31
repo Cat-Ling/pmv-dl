@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"testing"
 	"time"
 
@@ -139,6 +140,9 @@ func TestPornHaoMockListing(t *testing.T) {
 }
 
 func TestPornHaoLiveVideo(t *testing.T) {
+	if os.Getenv("PMVDL_LIVE_TESTS") != "1" {
+		t.Skip("skipping live network test; set PMVDL_LIVE_TESTS=1 to run")
+	}
 	client, err := common.NewHTTPClient()
 	if err != nil {
 		t.Fatalf("failed to create client: %v", err)

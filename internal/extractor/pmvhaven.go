@@ -3,6 +3,7 @@ package extractor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"net/http"
@@ -71,10 +72,11 @@ func (p *PMVHavenExtractor) Extract(ctx context.Context, client *http.Client, ta
 					return &Result{
 						Type: ResultTypeVideo,
 						Video: &VideoResult{
-							Title:     first.Title,
-							PageURL:   first.URL,
-							StreamURL: first.StreamURL,
-							Referer:   urlStr,
+							Title:        first.Title,
+							PageURL:      first.URL,
+							StreamURL:    first.StreamURL,
+							ThumbnailURL: first.ThumbnailURL,
+							Referer:      urlStr,
 						},
 					}, nil
 				}
@@ -133,6 +135,10 @@ func (p *PMVHavenExtractor) extractPlaylist(ctx context.Context, client *http.Cl
 							id, _ := resolveNuxtVal(vObj["_id"], data).(string)
 							title, _ := resolveNuxtVal(vObj["title"], data).(string)
 							m3u8, _ := resolveNuxtVal(vObj["hlsMasterPlaylistUrl"], data).(string)
+							thumb, _ := resolveNuxtVal(vObj["thumbnailUrl"], data).(string)
+							if thumb == "" {
+								thumb, _ = resolveNuxtVal(vObj["thumbnail"], data).(string)
+							}
 							if title == "" {
 								title = id
 							}
@@ -147,10 +153,11 @@ func (p *PMVHavenExtractor) extractPlaylist(ctx context.Context, client *http.Cl
 							if dedupKey != "" && !seen[dedupKey] {
 								seen[dedupKey] = true
 								entries = append(entries, PlaylistEntry{
-									Type:      ResultTypeVideo,
-									Title:     common.SanitizeFilename(title),
-									URL:       videoURL,
-									StreamURL: m3u8,
+									Type:         ResultTypeVideo,
+									Title:        common.SanitizeFilename(title),
+									URL:          videoURL,
+									ThumbnailURL: thumb,
+									StreamURL:    m3u8,
 								})
 							}
 						}
@@ -249,7 +256,7 @@ func (p *PMVHavenExtractor) extractVideo(ctx context.Context, client *http.Clien
 		m3u8Raw = rePMVAnyM3u8.FindString(normalizedStr)
 	}
 
-	var nuxtTitle string
+	var nuxtTitle, nuxtThumb string
 	if m := rePMVNuxtData.FindStringSubmatch(bodyStr); len(m) > 1 {
 		var data []any
 		if err := json.Unmarshal([]byte(m[1]), &data); err == nil {
@@ -269,6 +276,13 @@ func (p *PMVHavenExtractor) extractVideo(ctx context.Context, client *http.Clien
 							nuxtTitle = common.SanitizeFilename(tStr)
 						}
 					}
+					for _, thumbKey := range []string{"thumbnailUrl", "thumbnail", "poster"} {
+						if thumbRawVal, exists := itemMap[thumbKey]; exists && nuxtThumb == "" {
+							if tStr, ok := resolveNuxtVal(thumbRawVal, data).(string); ok && tStr != "" {
+								nuxtThumb = tStr
+							}
+						}
+					}
 					if m3u8Raw != "" && nuxtTitle != "" {
 						break
 					}
@@ -278,7 +292,7 @@ func (p *PMVHavenExtractor) extractVideo(ctx context.Context, client *http.Clien
 	}
 
 	if m3u8Raw == "" {
-		return nil, errorsNew("could not find .m3u8 stream URL in the page source")
+		return nil, errors.New("could not find .m3u8 stream URL in the page source")
 	}
 
 	m3u8URL, err := common.ValidateRemoteURL(m3u8Raw)
@@ -291,13 +305,26 @@ func (p *PMVHavenExtractor) extractVideo(ctx context.Context, client *http.Clien
 		title = p.extractVideoTitle(bodyStr, urlStr)
 	}
 
+	thumbURL := nuxtThumb
+	if thumbURL != "" {
+		if resolved, err := common.ResolveURL(pageURL, thumbURL); err == nil {
+			thumbURL = resolved.String()
+		} else {
+			thumbURL = ""
+		}
+	}
+	if thumbURL == "" {
+		thumbURL = extractThumbnailFromHTML(bodyStr, pageURL)
+	}
+
 	return &Result{
 		Type: ResultTypeVideo,
 		Video: &VideoResult{
-			Title:     title,
-			PageURL:   urlStr,
-			StreamURL: m3u8URL.String(),
-			Referer:   urlStr,
+			Title:        title,
+			PageURL:      urlStr,
+			StreamURL:    m3u8URL.String(),
+			ThumbnailURL: thumbURL,
+			Referer:      urlStr,
 		},
 	}, nil
 }
@@ -354,10 +381,6 @@ func (p *PMVHavenExtractor) extractVideoTitle(bodyStr, pageURL string) string {
 	}
 
 	return common.SanitizeFilename(title)
-}
-
-func errorsNew(msg string) error {
-	return fmt.Errorf("%s", msg)
 }
 
 func init() {
