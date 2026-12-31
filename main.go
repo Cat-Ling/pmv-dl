@@ -193,7 +193,7 @@ func printUsage(w io.Writer, ver string) {
 	fmt.Fprintln(w, "  -v, -version                               Print version and exit")
 	fmt.Fprintln(w, "  -list-extractors                           List supported extractors and exit")
 	fmt.Fprintln(w, "  -q, -quiet                                 Suppress non-error info and progress output")
-	fmt.Fprintln(w, "  -o, -output DIR                            Output directory, or '-' for stdout (default ./downloads)")
+	fmt.Fprintln(w, "  -o, -output DIR                            Output directory, or '-' for stdout (default .)")
 	fmt.Fprintln(w, "  -quality QUALITY                           Target quality: 1080, 720, 480, 360, best, low (default 1080)")
 	fmt.Fprintln(w, "  -threads N                                 Concurrent segment/image workers, 1-16 (default 4)")
 
@@ -267,8 +267,8 @@ func run(ctx context.Context, rawArgs []string, stdout, stderr io.Writer, client
 	fs.BoolVar(&quiet, "q", false, "Suppress non-error info and progress output")
 	fs.BoolVar(&quiet, "quiet", false, "Alias for -q")
 
-	fs.StringVar(&outDir, "output", "./downloads", "Directory to save downloads, or '-' for stdout piping")
-	fs.StringVar(&outDir, "o", "./downloads", "Alias for -output")
+	fs.StringVar(&outDir, "output", ".", "Directory to save downloads, or '-' for stdout piping")
+	fs.StringVar(&outDir, "o", ".", "Alias for -output")
 
 	quality := fs.String("quality", "1080", "Video quality (1080, 720, 480, 360, best, low)")
 	threads := fs.Int("threads", common.DefaultThreads, "Number of concurrent segment/image downloads (1-16)")

@@ -119,4 +119,19 @@ func TestCLIExitCodesAndQuiet(t *testing.T) {
 	if code := run(t.Context(), []string{"-o", t.TempDir(), srv.URL + "/one.mp4", srv.URL + "/missing.mp4"}, &stdout, &stderr, srv.Client()); code != ExitPartial {
 		t.Fatalf("partial batch exit code = %d, want %d (stderr=%s)", code, ExitPartial, stderr.String())
 	}
+
+	// Default output directory is current working directory, not ./downloads.
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(t.Context(), []string{srv.URL + "/one.mp4"}, &stdout, &stderr, srv.Client()); code != ExitOK {
+		t.Fatalf("default output dir run failed with code %d: stderr=%s", code, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "one.mp4")); err != nil {
+		t.Fatalf("expected one.mp4 in cwd %s: %v", cwd, err)
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "downloads")); !os.IsNotExist(err) {
+		t.Fatalf("did not expect downloads directory to be created in cwd %s", cwd)
+	}
 }

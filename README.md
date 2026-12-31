@@ -16,7 +16,7 @@ Run `./pmv-dl -list-extractors` to see all supported sites (PMVHaven, PMVClub/Go
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `-o`, `-output` | `./downloads` | Output directory, or `-` for stdout |
+| `-o`, `-output` | `.` | Output directory, or `-` for stdout |
 | `-q`, `-quiet` | `false` | Suppress non-error info and progress |
 | `-quality` | `1080` | `1080`, `720`, `480`, `360`, `best`, `low` |
 | `-threads` | `4` | Concurrent segment/image workers (`1-16`) |
